@@ -222,7 +222,10 @@ fun Path.newOutputStream(vararg options: OpenOption): OutputStream =
 
 private class InterruptedIOExceptionOutputStream(
     outputStream: OutputStream
-) : DelegateOutputStream(outputStream) {
+) : DelegateOutputStream(outputStream), AbortableOutputStream {
+    override fun abort() {
+        (outputStream as? AbortableOutputStream)?.abort()
+    }
     @Throws(IOException::class)
     override fun write(b: Int) {
         try {

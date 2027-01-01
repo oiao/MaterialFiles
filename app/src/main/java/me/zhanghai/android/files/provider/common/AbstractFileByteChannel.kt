@@ -22,6 +22,8 @@ import java.nio.channels.NonReadableChannelException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 abstract class AbstractFileByteChannel(
     private val isAppend: Boolean,
@@ -89,7 +91,7 @@ abstract class AbstractFileByteChannel(
                 onWrite(position, source)
                 position += remaining - source.remaining()
             }
-            return remaining
+            return remaining - source.remaining()
         }
     }
 
@@ -199,7 +201,7 @@ abstract class AbstractFileByteChannel(
     protected open fun onClose() {}
 
     private inner class ReadBuffer : Closeable {
-        private val buffer = ByteBuffer.allocate(BUFFER_SIZE).apply { limit(0) }
+        private var buffer = ByteBuffer.allocate(BUFFER_SIZE).apply { limit(0) }
         private var bufferedPosition = 0L
 
         private var pendingRead: Future<ByteBuffer>? = null
@@ -227,7 +229,12 @@ abstract class AbstractFileByteChannel(
                 pendingRead?.also { pendingRead = null }
             } ?: readIntoBufferAsync()
             val newBuffer = try {
-                future.get()
+                future.get(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+            } catch (e: TimeoutException) {
+                if (shouldCancelRead) {
+                    future.cancel(true)
+                }
+                throw IOException("Read timed out", e)
             } catch (e: CancellationException) {
                 throw InterruptedIOException().apply { initCause(e) }
             } catch (e: InterruptedException) {
@@ -240,7 +247,11 @@ abstract class AbstractFileByteChannel(
                     throw IOException(exception)
                 }
             }
-            buffer.clear()
+            if (newBuffer.remaining() > buffer.capacity()) {
+                buffer = ByteBuffer.allocate(newBuffer.remaining())
+            } else {
+                buffer.clear()
+            }
             buffer.put(newBuffer)
             buffer.flip()
             if (!buffer.hasRemaining()) {
@@ -280,7 +291,7 @@ abstract class AbstractFileByteChannel(
                         it.cancel(true)
                         if (joinCancelledRead) {
                             try {
-                                it.get()
+                                it.get(TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
                             } catch (e: Exception) {
                                 // Ignored
                             }
@@ -294,6 +305,6 @@ abstract class AbstractFileByteChannel(
 
     companion object {
         private const val BUFFER_SIZE = 1024 * 1024
-        private const val TIMEOUT_MILLIS = 15_000L
+        private const val TIMEOUT_MILLIS = 30_000L
     }
 }
