@@ -18,20 +18,33 @@ jobs:
         distribution: 'temurin'
         java-version: '21'
     - name: Decode CI signing keystore
+      id: signing
       shell: bash
       env:
         ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
       run: |
         if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$GITHUB_WORKSPACE/ci-signing.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$GITHUB_WORKSPACE/ci-signing.jks"
+          if [ -z "$KEY_ALIAS" ] && [ -n "$STORE_PASSWORD" ]; then
+            DETECTED_ALIAS=$(keytool -J-Duser.language=en -list -keystore "$GITHUB_WORKSPACE/ci-signing.jks" -storepass:env STORE_PASSWORD | awk -F', ' '/PrivateKeyEntry|keyEntry/{print $1; exit}')
+            if [ -z "$DETECTED_ALIAS" ]; then
+              echo "::error::Failed to detect PrivateKeyEntry alias from ci-signing.jks"
+              exit 1
+            fi
+            echo "::add-mask::$DETECTED_ALIAS"
+            echo "key_alias=$DETECTED_ALIAS" >> "$GITHUB_OUTPUT"
+            echo "Resolved signing key alias from decoded keystore."
+          fi
         fi
     - name: Build with Gradle
       env:
         STORE_FILE: ${{ github.workspace }}/ci-signing.jks
         STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-        KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || steps.signing.outputs.key_alias }}
         KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-      run: ./gradlew assembleDebug lintVitalRelease
+      run: ./gradlew assembleDebug testDebugUnitTest lintVitalRelease
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:

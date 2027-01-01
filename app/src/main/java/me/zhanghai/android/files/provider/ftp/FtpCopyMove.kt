@@ -8,10 +8,12 @@ package me.zhanghai.android.files.provider.ftp
 import java8.nio.file.FileAlreadyExistsException
 import java8.nio.file.NoSuchFileException
 import java8.nio.file.StandardCopyOption
+import me.zhanghai.android.files.provider.common.AbortableOutputStream
 import me.zhanghai.android.files.provider.common.CopyOptions
 import me.zhanghai.android.files.provider.common.copyTo
 import me.zhanghai.android.files.provider.ftp.client.Client
 import java.io.IOException
+import java.io.InterruptedIOException
 
 internal object FtpCopyMove {
     @Throws(IOException::class)
@@ -74,11 +76,16 @@ internal object FtpCopyMove {
                             copyOptions.progressListener
                         )
                         successful = true
+                    } catch (t: Throwable) {
+                        (targetOutputStream as? AbortableOutputStream)?.abort()
+                        throw t
                     } finally {
                         try {
                             targetOutputStream.close()
                         } catch (e: IOException) {
-                            throw e.toFileSystemExceptionForFtp(target.toString())
+                            if (successful) {
+                                throw e.toFileSystemExceptionForFtp(target.toString())
+                            }
                         } finally {
                             if (!successful) {
                                 try {
@@ -93,7 +100,7 @@ internal object FtpCopyMove {
                     try {
                         sourceInputStream.close()
                     } catch (e: IOException) {
-                        throw e.toFileSystemExceptionForFtp(source.toString())
+                        e.printStackTrace()
                     }
                 }
             }
@@ -133,21 +140,29 @@ internal object FtpCopyMove {
             if (!copyOptions.replaceExisting) {
                 throw FileAlreadyExistsException(source.toString(), target.toString(), null)
             }
-            try {
-                Client.delete(target, targetFile.isDirectory)
-            } catch (e: IOException) {
-                throw e.toFileSystemExceptionForFtp(target.toString())
-            }
         }
         var renameSuccessful = false
-        try {
-            Client.renameFile(source, target)
-            renameSuccessful = true
-        } catch (e: IOException) {
-            if (copyOptions.atomicMove) {
-                throw e.toFileSystemExceptionForFtp(source.toString(), target.toString())
+        if (source.authority == target.authority || copyOptions.atomicMove) {
+            try {
+                Client.renameFile(source, target)
+                renameSuccessful = true
+            } catch (e: InterruptedIOException) {
+                throw e
+            } catch (e: IOException) {
+                if (targetFile != null && !copyOptions.atomicMove) {
+                    try {
+                        Client.delete(target, targetFile.isDirectory)
+                        Client.renameFile(source, target)
+                        renameSuccessful = true
+                    } catch (e2: InterruptedIOException) {
+                        throw e2
+                    } catch (_: IOException) {
+                        // Fall through to copy + delete.
+                    }
+                } else if (copyOptions.atomicMove) {
+                    throw e.toFileSystemExceptionForFtp(source.toString(), target.toString())
+                }
             }
-            // Ignored.
         }
         if (renameSuccessful) {
             copyOptions.progressListener?.invoke(sourceSize)

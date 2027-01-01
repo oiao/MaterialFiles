@@ -1,8 +1,6 @@
 # Material Files
 
-[本文中文版](README_zh-CN.md)
-
-[![Android CI status](https://github.com/zhanghai/MaterialFiles/workflows/Android%20CI/badge.svg)](https://github.com/zhanghai/MaterialFiles/actions) [![GitHub release](https://img.shields.io/github/v/release/zhanghai/MaterialFiles)](https://github.com/zhanghai/MaterialFiles/releases) [![License](https://img.shields.io/github/license/zhanghai/MaterialFiles?color=blue)](LICENSE)
+Fork of https://github.com/zhanghai/MaterialFiles
 
 An open source Material Design file manager, for Android 5.0+.
 

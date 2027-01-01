@@ -31,15 +31,19 @@ import java.net.HttpURLConnection
 import java.time.Instant
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java8.nio.channels.SeekableByteChannel
 import me.zhanghai.android.files.app.okHttpClient
 import me.zhanghai.android.files.provider.common.LocalWatchService
 import me.zhanghai.android.files.provider.common.NotifyEntryModifiedOutputStream
 import me.zhanghai.android.files.provider.common.NotifyEntryModifiedSeekableByteChannel
+import okhttp3.ConnectionPool
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Route
 
 // See also https://github.com/miquels/webdavfs/blob/master/fuse.go
@@ -58,6 +62,40 @@ object Client {
 
     private val collectionMemberCache = Collections.synchronizedMap(WeakHashMap<Path, Response>())
 
+    private val disconnectExecutor = Executors.newCachedThreadPool { runnable ->
+        Thread(runnable, "WebDavDisconnect").apply { isDaemon = true }
+    }
+
+    @Throws(IOException::class)
+    internal fun getHttpClient(authority: Authority): OkHttpClient = getClient(authority)
+
+    fun disconnect(authority: Authority) {
+        val removedClient = synchronized(clients) { clients.remove(authority) }
+        synchronized(collectionMemberCache) {
+            val iterator = collectionMemberCache.keys.iterator()
+            while (iterator.hasNext()) {
+                if (iterator.next().authority == authority) {
+                    iterator.remove()
+                }
+            }
+        }
+        WebDavUploader.clearAuthorityState(authority)
+        if (removedClient != null) {
+            disconnectExecutor.execute {
+                try {
+                    removedClient.connectionPool.evictAll()
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+        }
+    }
+
+    internal fun onExternalEntryCreated(path: Path) {
+        collectionMemberCache -= path
+        LocalWatchService.onEntryCreated(path as Java8Path)
+    }
+
     @Throws(IOException::class)
     private fun getClient(authority: Authority): OkHttpClient {
         synchronized(clients) {
@@ -68,6 +106,7 @@ object Client {
                 client = okHttpClient.newBuilder()
                     // Turn off follow redirects for PROPFIND.
                     .followRedirects(false)
+                    .connectionPool(ConnectionPool(4, 2, TimeUnit.MINUTES))
                     .cookieJar(MemoryCookieJar())
                     .addNetworkInterceptor(authenticatorInterceptor)
                     .authenticator(authenticatorInterceptor)
@@ -85,16 +124,19 @@ object Client {
         } catch (e: IOException) {
             throw e.toDavException()
         }
+        collectionMemberCache -= path
         LocalWatchService.onEntryCreated(path as Java8Path)
     }
 
     @Throws(DavException::class)
     fun makeFile(path: Path) {
         try {
-            put(path).close()
+            DavResource(getClient(path.authority), path.url)
+                .put(byteArrayOf().toRequestBody()) {}
         } catch (e: IOException) {
             throw e.toDavException()
         }
+        collectionMemberCache -= path
         LocalWatchService.onEntryCreated(path as Java8Path)
     }
 
@@ -110,12 +152,26 @@ object Client {
     }
 
     @Throws(DavException::class)
-    fun move(source: Path, target: Path) {
+    fun copy(source: Path, target: Path, overwrite: Boolean = false) {
         if (source.authority != target.authority) {
-            throw IOException("Paths aren't on the same authority")
+            throw IOException("Paths aren't on the same authority").toDavException()
         }
         try {
-            DavResource(getClient(source.authority), source.url).move(target.url, false) {}
+            DavResource(getClient(source.authority), source.url).copy(target.url, overwrite) {}
+        } catch (e: IOException) {
+            throw e.toDavException()
+        }
+        collectionMemberCache -= target
+        LocalWatchService.onEntryCreated(target as Java8Path)
+    }
+
+    @Throws(DavException::class)
+    fun move(source: Path, target: Path, overwrite: Boolean = false) {
+        if (source.authority != target.authority) {
+            throw IOException("Paths aren't on the same authority").toDavException()
+        }
+        try {
+            DavResource(getClient(source.authority), source.url).move(target.url, overwrite) {}
         } catch (e: IOException) {
             throw e.toDavException()
         }
@@ -201,9 +257,8 @@ object Client {
         try {
             val client = getClient(path.authority)
             val resource = DavResource(client, path.url)
-            val patchSupport = resource.getPatchSupport()
             return NotifyEntryModifiedSeekableByteChannel(
-                FileByteChannel(resource, patchSupport, isAppend), path as Java8Path
+                FileByteChannel(resource, null, isAppend), path as Java8Path
             )
         } catch (e: IOException) {
             throw e.toDavException()
@@ -228,10 +283,13 @@ object Client {
     }
 
     @Throws(DavException::class)
-    fun put(path: Path): OutputStream =
+    fun put(path: Path, contentLength: Long = -1L): OutputStream =
         try {
+            collectionMemberCache -= path
             NotifyEntryModifiedOutputStream(
-                DavResource(getClient(path.authority), path.url).putCompat(), path as Java8Path
+                DavResource(getClient(path.authority), path.url)
+                    .putCompat(contentLength = contentLength),
+                path as Java8Path
             )
         } catch (e: IOException) {
             throw e.toDavException()
@@ -264,8 +322,10 @@ object Client {
         private val authenticator: Authenticator,
         private val authority: Authority
     ) : AuthenticatorInterceptor {
+        @Volatile
         private var authenticatorInterceptorCache: Pair<Authentication, AuthenticatorInterceptor>? =
             null
+        private val cacheLock = Any()
 
         private fun getAuthenticatorInterceptor(): AuthenticatorInterceptor {
             val authentication = authenticator.getAuthentication(authority)
@@ -276,8 +336,16 @@ object Client {
                     return cachedAuthenticatorInterceptor
                 }
             }
-            return authentication.createAuthenticatorInterceptor(authority).also {
-                authenticatorInterceptorCache = authentication to it
+            return synchronized(cacheLock) {
+                authenticatorInterceptorCache?.let {
+                    (cachedAuthentication, cachedAuthenticatorInterceptor) ->
+                    if (cachedAuthentication == authentication) {
+                        return@synchronized cachedAuthenticatorInterceptor
+                    }
+                }
+                authentication.createAuthenticatorInterceptor(authority).also {
+                    authenticatorInterceptorCache = authentication to it
+                }
             }
         }
 

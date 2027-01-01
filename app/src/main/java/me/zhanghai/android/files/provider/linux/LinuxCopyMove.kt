@@ -20,7 +20,7 @@ import java.io.IOException
 import java.io.InterruptedIOException
 
 internal object LinuxCopyMove {
-    private const val SEND_FILE_COUNT = 8 * 1024
+    private const val SEND_FILE_COUNT = 512 * 1024
 
     private val XATTR_NAME_PREFIX_USER = "user.".toByteString()
 
@@ -216,7 +216,7 @@ internal object LinuxCopyMove {
                 if (!(copyOptions.copyAttributes || xattrName.startsWith(XATTR_NAME_PREFIX_USER))) {
                     continue
                 }
-                val xattrValue = Syscall.lgetxattr(target, xattrName)
+                val xattrValue = Syscall.lgetxattr(source, xattrName)
                 Syscall.lsetxattr(target, xattrName, xattrValue, 0)
             }
         } catch (e: SyscallException) {

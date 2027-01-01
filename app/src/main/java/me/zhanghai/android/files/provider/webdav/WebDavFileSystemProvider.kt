@@ -6,6 +6,7 @@
 package me.zhanghai.android.files.provider.webdav
 
 import at.bitfire.dav4jvm.exception.DavException
+import at.bitfire.dav4jvm.exception.HttpException
 import java8.nio.channels.FileChannel
 import java8.nio.channels.SeekableByteChannel
 import java8.nio.file.AccessMode
@@ -30,10 +31,12 @@ import java8.nio.file.attribute.FileAttributeView
 import java8.nio.file.spi.FileSystemProvider
 import me.zhanghai.android.files.provider.common.ByteString
 import me.zhanghai.android.files.provider.common.ByteStringPath
+import me.zhanghai.android.files.provider.common.CopyOptions
 import me.zhanghai.android.files.provider.common.DelegateSchemeFileSystemProvider
 import me.zhanghai.android.files.provider.common.PathListDirectoryStream
 import me.zhanghai.android.files.provider.common.PathObservable
 import me.zhanghai.android.files.provider.common.PathObservableProvider
+import me.zhanghai.android.files.provider.common.RemoteTransferProvider
 import me.zhanghai.android.files.provider.common.Searchable
 import me.zhanghai.android.files.provider.common.WalkFileTreeSearchable
 import me.zhanghai.android.files.provider.common.WatchServicePathObservable
@@ -46,13 +49,16 @@ import me.zhanghai.android.files.provider.common.toOpenOptions
 import me.zhanghai.android.files.provider.webdav.client.Authority
 import me.zhanghai.android.files.provider.webdav.client.Client
 import me.zhanghai.android.files.provider.webdav.client.Protocol
+import me.zhanghai.android.files.provider.webdav.client.WebDavUploader
 import me.zhanghai.android.files.provider.webdav.client.isSymbolicLink
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.HttpURLConnection
 import java.net.URI
 
-object WebDavFileSystemProvider : FileSystemProvider(), PathObservableProvider, Searchable {
+object WebDavFileSystemProvider : FileSystemProvider(), PathObservableProvider, Searchable,
+    RemoteTransferProvider {
     private val HIDDEN_FILE_NAME_PREFIX = ".".toByteString()
 
     private val fileSystems = mutableMapOf<Authority, WebDavFileSystem>()
@@ -158,8 +164,24 @@ object WebDavFileSystemProvider : FileSystemProvider(), PathObservableProvider, 
     }
 
     @Throws(IOException::class)
-    override fun newOutputStream(file: Path, vararg options: OpenOption): OutputStream {
+    override fun newOutputStream(file: Path, vararg options: OpenOption): OutputStream =
+        newUploadOutputStream(file, -1L, 0L, *options)
+
+    override fun supportsAtomicPartUpload(): Boolean = false
+
+    override fun supportsResumeUpload(): Boolean = false
+
+    @Throws(IOException::class)
+    override fun newUploadOutputStream(
+        file: Path,
+        size: Long,
+        appendOffset: Long,
+        vararg options: OpenOption
+    ): OutputStream {
         file as? WebDavPath ?: throw ProviderMismatchException(file.toString())
+        if (appendOffset != 0L) {
+            throw UnsupportedOperationException("Append offset $appendOffset is not supported")
+        }
         val optionsSet = mutableSetOf(*options)
         if (optionsSet.isEmpty()) {
             optionsSet += StandardOpenOption.CREATE
@@ -183,10 +205,25 @@ object WebDavFileSystemProvider : FileSystemProvider(), PathObservableProvider, 
             throw NoSuchFileException(file.toString())
         }
         try {
-            return Client.put(file)
+            return Client.put(file, size.takeIf { it >= 0L } ?: -1L)
         } catch (e: DavException) {
             throw e.toFileSystemException(file.toString())
         }
+    }
+
+    @Throws(IOException::class)
+    override fun uploadFromSource(
+        source: Path,
+        target: Path,
+        size: Long,
+        copyOptions: CopyOptions
+    ): Boolean {
+        target as? WebDavPath ?: throw ProviderMismatchException(target.toString())
+        return WebDavUploader.uploadFromSource(source, target, size, copyOptions)
+    }
+
+    override fun discardResumable(source: Path, target: Path) {
+        WebDavUploader.discardResumable(source, target)
     }
 
     @Throws(IOException::class)
@@ -274,6 +311,11 @@ object WebDavFileSystemProvider : FileSystemProvider(), PathObservableProvider, 
         }
         try {
             Client.makeCollection(directory)
+        } catch (e: HttpException) {
+            if (e.code == HttpURLConnection.HTTP_BAD_METHOD) {
+                throw FileAlreadyExistsException(directory.toString()).apply { initCause(e) }
+            }
+            throw e.toFileSystemException(directory.toString())
         } catch (e: DavException) {
             throw e.toFileSystemException(directory.toString())
         }

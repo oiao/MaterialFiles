@@ -28,12 +28,18 @@ class RemoteSeekableByteChannel : ForceableChannel, SeekableByteChannel, Parcela
     @Throws(IOException::class)
     override fun read(destination: ByteBuffer): Int =
         if (remoteChannel != null) {
-            val destinationBytes = ByteArray(destination.remaining())
-            val size = remoteChannel.call { exception -> read(destinationBytes, exception) }
-            if (size > 0) {
-                destination.put(destinationBytes, 0, size)
+            val remaining = destination.remaining()
+            if (remaining == 0) {
+                0
+            } else {
+                val chunkSize = remaining.coerceAtMost(MAX_BINDER_BUFFER_SIZE)
+                val destinationBytes = ByteArray(chunkSize)
+                val size = remoteChannel.call { exception -> read(destinationBytes, exception) }
+                if (size > 0) {
+                    destination.put(destinationBytes, 0, size)
+                }
+                size
             }
-            size
         } else {
             localChannel!!.read(destination)
         }
@@ -41,13 +47,21 @@ class RemoteSeekableByteChannel : ForceableChannel, SeekableByteChannel, Parcela
     @Throws(IOException::class)
     override fun write(source: ByteBuffer): Int =
         if (remoteChannel != null) {
-            val oldPosition = source.position()
-            val sourceBytes = ByteArray(source.remaining())
-            source.get(sourceBytes)
-            source.position(oldPosition)
-            val size = remoteChannel.call { exception -> write(sourceBytes, exception) }
-            source.position(oldPosition + size)
-            size
+            var totalWritten = 0
+            while (source.hasRemaining()) {
+                val oldPosition = source.position()
+                val chunkSize = source.remaining().coerceAtMost(MAX_BINDER_BUFFER_SIZE)
+                val sourceBytes = ByteArray(chunkSize)
+                source.get(sourceBytes)
+                source.position(oldPosition)
+                val size = remoteChannel.call { exception -> write(sourceBytes, exception) }
+                source.position(oldPosition + size)
+                totalWritten += size
+                if (size < chunkSize) {
+                    break
+                }
+            }
+            totalWritten
         } else {
             localChannel!!.write(source)
         }
@@ -162,6 +176,8 @@ class RemoteSeekableByteChannel : ForceableChannel, SeekableByteChannel, Parcela
     }
 
     companion object {
+        internal const val MAX_BINDER_BUFFER_SIZE = 64 * 1024
+
         @JvmField
         val CREATOR = object : Parcelable.Creator<RemoteSeekableByteChannel> {
             override fun createFromParcel(source: Parcel): RemoteSeekableByteChannel =

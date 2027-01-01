@@ -143,7 +143,7 @@ configurations.configureEach {
 
 dependencies {
     // We need https://github.com/bitfireAT/dav4jvm/commit/c1bc14348831bcdb00f3a6eec4859b81c7dc3728
-    implementation('com.github.bitfireAT:dav4jvm:ec6264d427') {
+    implementation('com.github.bitfireAT:dav4jvm:ec6264d42796') {
         exclude group: 'org.ogce', module: 'xpp3'
     }
     implementation 'com.github.chrisbanes:PhotoView:2.3.0'
@@ -183,12 +183,10 @@ dependencies {
     implementation 'com.drakeet.drawer:drawer:1.0.3'
     implementation 'com.h6ah4i.android.materialshadowninepatch:materialshadowninepatch:1.0.0'
     implementation 'com.h6ah4i.android.widget.advrecyclerview:advrecyclerview:1.0.0'
-    // SMBJ 0.12.0 breaks anonymous authentication: https://github.com/hierynomus/smbj/issues/792
-    //noinspection GradleDependency
-    implementation ('com.hierynomus:smbj:0.11.5') {
-        // org.bouncycastle:bcprov-jdk15on uses bytecode version unsupported by Jetifier, so use
-        // org.bouncycastle:bcprov-jdk15to18 instead.
+    implementation ('com.hierynomus:smbj:0.15.0') {
+        // Use org.bouncycastle:bcprov-jdk15to18 for Android compatibility.
         exclude group: 'org.bouncycastle', module: 'bcprov-jdk15on'
+        exclude group: 'org.bouncycastle', module: 'bcprov-jdk18on'
     }
     def bouncy_castle_version = '1.81'
     implementation "org.bouncycastle:bcprov-jdk15to18:$bouncy_castle_version"
@@ -245,4 +243,5 @@ dependencies {
     // Also a dependency of jCIFS-NG.
     implementation 'org.slf4j:slf4j-android:1.7.36'
 
+    testImplementation 'junit:junit:4.13.2'
 }

@@ -190,23 +190,34 @@ internal object SmbCopyMove {
             if (!copyOptions.replaceExisting) {
                 throw FileAlreadyExistsException(source.toString(), target.toString(), null)
             }
-            try {
-                Client.delete(target)
-            } catch (e: ClientException) {
-                throw e.toFileSystemException(target.toString())
-            }
         }
         var renameSuccessful = false
         try {
             Client.rename(source, target)
             renameSuccessful = true
         } catch (e: ClientException) {
-            if (copyOptions.atomicMove) {
+            if (targetInformation != null && copyOptions.replaceExisting
+                && !copyOptions.atomicMove) {
+                // Retry after deleting target when the server rejects rename-over-existing.
+                try {
+                    Client.delete(target)
+                } catch (e2: ClientException) {
+                    val deleteException = e2.toFileSystemException(target.toString())
+                    if (deleteException !is NoSuchFileException) {
+                        throw deleteException
+                    }
+                }
+                try {
+                    Client.rename(source, target)
+                    renameSuccessful = true
+                } catch (_: ClientException) {
+                    // Fall back to copy + delete below.
+                }
+            } else if (copyOptions.atomicMove) {
                 e.maybeThrowAtomicMoveNotSupportedException(source.toString(), target.toString())
                 e.maybeThrowInvalidFileNameException(target.toString())
                 throw e.toFileSystemException(source.toString(), target.toString())
             }
-            // Ignored.
         }
         if (renameSuccessful) {
             copyOptions.progressListener?.invoke(sourceInformation.endOfFile)

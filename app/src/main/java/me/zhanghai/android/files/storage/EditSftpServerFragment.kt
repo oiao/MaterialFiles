@@ -25,8 +25,11 @@ import me.zhanghai.android.files.databinding.EditSftpServerFragmentBinding
 import me.zhanghai.android.files.file.MimeType
 import me.zhanghai.android.files.filelist.FileListActivity
 import me.zhanghai.android.files.provider.sftp.client.Authority
+import me.zhanghai.android.files.provider.sftp.client.Client
 import me.zhanghai.android.files.provider.sftp.client.PasswordAuthentication
 import me.zhanghai.android.files.provider.sftp.client.PublicKeyAuthentication
+import me.zhanghai.android.files.provider.sftp.client.SftpHostKeyStore
+import me.zhanghai.android.files.settings.Settings
 import me.zhanghai.android.files.ui.UnfilteredArrayAdapter
 import me.zhanghai.android.files.util.ActionState
 import me.zhanghai.android.files.util.ParcelableArgs
@@ -39,6 +42,7 @@ import me.zhanghai.android.files.util.isReady
 import me.zhanghai.android.files.util.launchSafe
 import me.zhanghai.android.files.util.showToast
 import me.zhanghai.android.files.util.takeIfNotEmpty
+import me.zhanghai.android.files.util.valueCompat
 import me.zhanghai.android.files.util.viewModels
 import java.net.URI
 
@@ -237,6 +241,18 @@ class EditSftpServerFragment : Fragment() {
 
     private fun saveOrAdd() {
         val server = getServerOrSetError() ?: return
+        val oldServer = args.server
+        if (oldServer != null) {
+            Client.disconnect(oldServer.authority)
+            if (oldServer.authority.host != server.authority.host ||
+                oldServer.authority.port != server.authority.port
+            ) {
+                clearHostKeyIfUnused(oldServer)
+            }
+            // Clear the pinned host key on edit-save so users can trust a rotated server key.
+            SftpHostKeyStore.clearHostKey(server.authority.host, server.authority.port)
+        }
+        Client.disconnect(server.authority)
         Storages.addOrReplace(server)
         finish()
     }
@@ -272,8 +288,24 @@ class EditSftpServerFragment : Fragment() {
     }
 
     private fun remove() {
-        Storages.remove(args.server!!)
+        val server = args.server!!
+        Client.disconnect(server.authority)
+        Storages.remove(server)
+        clearHostKeyIfUnused(server)
         finish()
+    }
+
+    private fun clearHostKeyIfUnused(removedServer: SftpServer) {
+        val authority = removedServer.authority
+        val stillInUse = Settings.STORAGES.valueCompat.any { storage ->
+            storage is SftpServer &&
+                storage.id != removedServer.id &&
+                storage.authority.host.equals(authority.host, ignoreCase = true) &&
+                storage.authority.port == authority.port
+        }
+        if (!stillInUse) {
+            SftpHostKeyStore.clearHostKey(authority.host, authority.port)
+        }
     }
 
     private fun getServerOrSetError(): SftpServer? {

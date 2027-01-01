@@ -23,6 +23,9 @@ import kotlinx.parcelize.Parcelize
 import me.zhanghai.android.files.R
 import me.zhanghai.android.files.databinding.EditSmbServerFragmentBinding
 import me.zhanghai.android.files.provider.smb.client.Authority
+import me.zhanghai.android.files.provider.smb.client.Client
+import me.zhanghai.android.files.settings.Settings
+import me.zhanghai.android.files.util.valueCompat
 import me.zhanghai.android.files.ui.UnfilteredArrayAdapter
 import me.zhanghai.android.files.util.ActionState
 import me.zhanghai.android.files.util.ParcelableArgs
@@ -213,6 +216,11 @@ class EditSmbServerFragment : Fragment() {
 
     private fun saveOrAdd() {
         val server = getServerOrSetError() ?: return
+        val oldServer = args.server
+        if (oldServer != null) {
+            Client.disconnect(oldServer.authority)
+        }
+        Client.disconnect(server.authority)
         Storages.addOrReplace(server)
         setResult(Activity.RESULT_OK)
         finish()
@@ -250,7 +258,13 @@ class EditSmbServerFragment : Fragment() {
     }
 
     private fun remove() {
-        Storages.remove(args.server!!)
+        val server = args.server!!
+        Storages.remove(server)
+        val authorityStillUsed = Settings.STORAGES.valueCompat
+            .any { it is SmbServer && it.id != server.id && it.authority == server.authority }
+        if (!authorityStillUsed) {
+            Client.disconnect(server.authority)
+        }
         setResult(Activity.RESULT_OK)
         finish()
     }

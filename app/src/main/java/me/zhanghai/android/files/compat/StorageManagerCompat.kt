@@ -10,13 +10,9 @@ import android.os.Handler
 import android.os.ParcelFileDescriptor
 import android.os.storage.StorageManager
 import android.os.storage.StorageVolume
-import kotlinx.coroutines.runBlocking
 import me.zhanghai.android.files.util.lazyReflectedMethod
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
 
 private val getVolumeListMethod by lazyReflectedMethod(StorageManager::class.java, "getVolumeList")
 
@@ -44,31 +40,27 @@ fun StorageManager.openProxyFileDescriptorCompat(
             throw UnsupportedOperationException("mode $mode")
         }
         val pfds = ParcelFileDescriptor.createReliablePipe()
-        PipeWriter(pfds[1], callback, handler).start()
+        PipeWriter(pfds[1], callback).start()
         pfds[0]
     }
 
 private class PipeWriter(
     private val pfd: ParcelFileDescriptor,
-    private val callback: ProxyFileDescriptorCallbackCompat,
-    private val handler: Handler
+    private val callback: ProxyFileDescriptorCallbackCompat
 ) : Thread("StorageManagerCompat.PipeWriter-${id.getAndIncrement()}") {
     override fun run() {
         try {
             ParcelFileDescriptor.AutoCloseOutputStream(pfd).use { outputStream ->
                 var offset = 0L
-                val buffer = ByteArray(4 * 1024)
+                val buffer = ByteArray(PIPE_BUFFER_SIZE)
                 while (true) {
-                    val size = runBlocking {
-                        callback.awaitOnRead(offset, buffer.size, buffer, handler)
-                    }
+                    val size = callback.onRead(offset, buffer.size, buffer)
                     if (size == 0) {
                         break
                     }
                     offset += size.toLong()
                     outputStream.write(buffer, 0, size)
                 }
-                runBlocking { callback.awaitOnRelease(handler) }
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -77,42 +69,17 @@ private class PipeWriter(
             } catch (e2: IOException) {
                 e2.printStackTrace()
             }
+        } finally {
+            try {
+                callback.onRelease()
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
         }
     }
 
     companion object {
+        private const val PIPE_BUFFER_SIZE = 64 * 1024
         private val id = AtomicInteger()
-    }
-}
-
-private suspend fun ProxyFileDescriptorCallbackCompat.awaitOnRead(
-    offset: Long,
-    size: Int,
-    data: ByteArray,
-    handler: Handler
-): Int =
-    suspendCoroutine { continuation ->
-        handler.post {
-            val readSize = try {
-                onRead(offset, size, data)
-            } catch (t: Throwable) {
-                continuation.resumeWithException(t)
-                return@post
-            }
-            continuation.resume(readSize)
-        }
-    }
-
-private suspend fun ProxyFileDescriptorCallbackCompat.awaitOnRelease(handler: Handler) {
-    suspendCoroutine<Unit> { continuation ->
-        handler.post {
-            try {
-                onRelease()
-            } catch (t: Throwable) {
-                continuation.resumeWithException(t)
-                return@post
-            }
-            continuation.resume(Unit)
-        }
     }
 }

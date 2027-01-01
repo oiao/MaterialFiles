@@ -19,6 +19,7 @@ import java8.nio.file.LinkOption
 import java8.nio.file.OpenOption
 import java8.nio.file.Path
 import java8.nio.file.ProviderMismatchException
+import java8.nio.file.StandardOpenOption
 import java8.nio.file.attribute.BasicFileAttributes
 import java8.nio.file.attribute.FileAttribute
 import java8.nio.file.attribute.FileAttributeView
@@ -29,6 +30,7 @@ import me.zhanghai.android.files.provider.common.InvalidFileNameException
 import me.zhanghai.android.files.provider.common.PathIteratorDirectoryStream
 import me.zhanghai.android.files.provider.common.PathObservable
 import me.zhanghai.android.files.provider.common.PathObservableProvider
+import me.zhanghai.android.files.provider.common.RemoteTransferProvider
 import me.zhanghai.android.files.provider.common.Searchable
 import me.zhanghai.android.files.provider.common.WalkFileTreeSearchable
 import me.zhanghai.android.files.provider.common.WatchServicePathObservable
@@ -45,11 +47,19 @@ import me.zhanghai.android.files.provider.smb.client.FileInformation
 import me.zhanghai.android.files.provider.smb.client.SymbolicLinkReparseData
 import me.zhanghai.android.files.util.enumSetOf
 import me.zhanghai.android.files.util.takeIfNotEmpty
+import com.hierynomus.mssmb2.SMB2CreateDisposition
 import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
 import java.net.URI
 
-object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Searchable {
+object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Searchable,
+    RemoteTransferProvider {
     private const val SCHEME = "smb"
+
+    override fun supportsAtomicPartUpload(): Boolean = true
+
+    override fun supportsResumeUpload(): Boolean = true
 
     private val HIDDEN_FILE_NAME_PREFIX = ".".toByteString()
 
@@ -129,6 +139,79 @@ object SmbFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
     ): FileChannel {
         file as? SmbPath ?: throw ProviderMismatchException(file.toString())
         throw UnsupportedOperationException()
+    }
+
+    @Throws(IOException::class)
+    override fun newInputStream(file: Path, vararg options: OpenOption): InputStream {
+        file as? SmbPath ?: throw ProviderMismatchException(file.toString())
+        val openOptions = options.toOpenOptions()
+        if (openOptions.write) {
+            throw UnsupportedOperationException(StandardOpenOption.WRITE.toString())
+        }
+        if (openOptions.append) {
+            throw UnsupportedOperationException(StandardOpenOption.APPEND.toString())
+        }
+        return try {
+            Client.openInputStream(file, openOptions.noFollowLinks)
+        } catch (e: ClientException) {
+            throw e.toFileSystemException(file.toString())
+        }
+    }
+
+    @Throws(IOException::class)
+    override fun newOutputStream(file: Path, vararg options: OpenOption): OutputStream =
+        newUploadOutputStream(file, size = -1L, appendOffset = 0L, *options)
+
+    @Throws(IOException::class)
+    override fun newUploadOutputStream(
+        file: Path,
+        size: Long,
+        appendOffset: Long,
+        vararg options: OpenOption
+    ): OutputStream {
+        file as? SmbPath ?: throw ProviderMismatchException(file.toString())
+        val optionSet = if (options.isEmpty()) {
+            setOf<OpenOption>(
+                StandardOpenOption.CREATE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                StandardOpenOption.WRITE
+            )
+        } else {
+            val set = mutableSetOf<OpenOption>()
+            for (option in options) {
+                if (option == StandardOpenOption.READ) {
+                    throw IllegalArgumentException("READ not allowed")
+                }
+                set += option
+            }
+            set += StandardOpenOption.WRITE
+            set
+        }
+        val openOptions = optionSet.toOpenOptions()
+        val desiredAccess = openOptions.toSmbDesiredAccess()
+        val fileAttributes = openOptions.toSmbFileAttributes()
+        val shareAccess = openOptions.toSmbShareAccess()
+        val createDisposition = if (appendOffset > 0L) {
+            SMB2CreateDisposition.FILE_OPEN
+        } else {
+            openOptions.toSmbCreateDisposition()
+        }
+        val createOptions = openOptions.toSmbCreateOptions()
+        return try {
+            Client.openOutputStream(
+                file,
+                desiredAccess,
+                fileAttributes,
+                shareAccess,
+                createDisposition,
+                createOptions,
+                initialOffset = appendOffset,
+                appendToEnd = openOptions.append && appendOffset == 0L,
+                expectedSize = size
+            )
+        } catch (e: ClientException) {
+            throw e.toFileSystemException(file.toString())
+        }
     }
 
     @Throws(IOException::class)

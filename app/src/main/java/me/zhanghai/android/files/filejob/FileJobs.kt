@@ -45,6 +45,7 @@ import me.zhanghai.android.files.provider.archive.createArchiveRootPath
 import me.zhanghai.android.files.provider.archive.isArchivePath
 import me.zhanghai.android.files.provider.common.ByteString
 import me.zhanghai.android.files.provider.common.ByteStringBuilder
+import me.zhanghai.android.files.provider.common.ForeignCopyMove
 import me.zhanghai.android.files.provider.common.InvalidFileNameException
 import me.zhanghai.android.files.provider.common.PosixFileModeBit
 import me.zhanghai.android.files.provider.common.PosixFileStore
@@ -470,6 +471,10 @@ private class TransferInfo(scanInfo: ScanInfo, val target: Path?) {
 
     fun addToTransferredSize(size: Long) {
         transferredSize += size
+    }
+
+    fun subtractFromTransferredSize(size: Long) {
+        transferredSize = (transferredSize - size).coerceAtLeast(0L)
     }
 
     fun shouldPostNotification(): Boolean {
@@ -1279,6 +1284,7 @@ private fun FileJob.copyOrMove(
     var retry: Boolean
     do {
         retry = false
+        var attemptTransferredSize = 0L
         val options = mutableListOf<CopyOption>().apply {
             this += LinkOption.NOFOLLOW_LINKS
             if (copyAttributes) {
@@ -1288,6 +1294,7 @@ private fun FileJob.copyOrMove(
                 this += StandardCopyOption.REPLACE_EXISTING
             }
             this += ProgressCopyOption(PROGRESS_INTERVAL_MILLIS) {
+                attemptTransferredSize += it
                 transferInfo.addToTransferredSize(it)
                 postCopyMoveNotification(transferInfo, source, type)
             }
@@ -1302,6 +1309,7 @@ private fun FileJob.copyOrMove(
             transferInfo.incrementTransferredFileCount()
             postCopyMoveNotification(transferInfo, source, type)
         } catch (e: FileAlreadyExistsException) {
+            transferInfo.subtractFromTransferredSize(attemptTransferredSize)
             val sourceFile = source.loadFileItem()
             val targetFile = target.loadFileItem()
             val sourceIsDirectory = sourceFile.attributesNoFollowLinks.isDirectory
@@ -1370,6 +1378,8 @@ private fun FileJob.copyOrMove(
                 FileJobConflictAction.CANCEL -> throw InterruptedIOException()
             }
         } catch (e: InvalidFileNameException) {
+            transferInfo.subtractFromTransferredSize(attemptTransferredSize)
+            ForeignCopyMove.discardResumable(source, target)
             // TODO: Prompt invalid name.
             if (false) {
                 retry = true
@@ -1377,10 +1387,14 @@ private fun FileJob.copyOrMove(
             }
             throw e
         } catch (e: InterruptedIOException) {
+            transferInfo.subtractFromTransferredSize(attemptTransferredSize)
+            ForeignCopyMove.discardResumable(source, target)
             throw e
         } catch (e: IOException) {
+            transferInfo.subtractFromTransferredSize(attemptTransferredSize)
             e.printStackTrace()
             if (actionAllInfo.skipCopyMoveError) {
+                ForeignCopyMove.discardResumable(source, target)
                 transferInfo.skipFile(source)
                 postCopyMoveNotification(transferInfo, source, type)
                 return false
@@ -1419,6 +1433,7 @@ private fun FileJob.copyOrMove(
                     continue
                 }
                 FileJobErrorAction.NEGATIVE -> {
+                    ForeignCopyMove.discardResumable(source, target)
                     if (result.isAll) {
                         actionAllInfo.skipCopyMoveError = true
                     }
@@ -1427,11 +1442,15 @@ private fun FileJob.copyOrMove(
                     false
                 }
                 FileJobErrorAction.CANCELED -> {
+                    ForeignCopyMove.discardResumable(source, target)
                     transferInfo.skipFile(source)
                     postCopyMoveNotification(transferInfo, source, type)
                     false
                 }
-                FileJobErrorAction.NEUTRAL -> throw InterruptedIOException()
+                FileJobErrorAction.NEUTRAL -> {
+                    ForeignCopyMove.discardResumable(source, target)
+                    throw InterruptedIOException()
+                }
             }
         }
     } while (retry)

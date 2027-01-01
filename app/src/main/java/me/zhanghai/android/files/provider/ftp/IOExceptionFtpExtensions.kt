@@ -3,12 +3,14 @@ package me.zhanghai.android.files.provider.ftp
 import java8.nio.file.FileSystemException
 import me.zhanghai.android.files.provider.ftp.client.NegativeReplyCodeException
 import java.io.IOException
+import java.io.InterruptedIOException
 
 fun IOException.toFileSystemExceptionForFtp(
     file: String?,
     other: String? = null
-): FileSystemException =
+): IOException =
     when (this) {
+        is InterruptedIOException -> this
         is NegativeReplyCodeException -> toFileSystemException(file, other)
         else ->
             FileSystemException(file, other, message)

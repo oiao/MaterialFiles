@@ -28,6 +28,9 @@ internal fun File.serverCopy(
     length: Long,
     listener: ProgressListener?
 ) {
+    if (length <= 0L) {
+        return
+    }
     val resumeKey = requestResumeKey()
     var maxChunkSize = 1024 * 1024L
     var maxNumberOfChunks = 16L
@@ -41,6 +44,9 @@ internal fun File.serverCopy(
             chunksSourceOffset, chunksTargetOffset, chunksLength, maxNumberOfChunks, maxChunkSize,
             maxRequestSize
         )
+        if (chunks.isEmpty()) {
+            throw SMBRuntimeException("Unable to build server copy chunks")
+        }
         val request = CopyChunkRequest(resumeKey, chunks)
         val (responseHeader, response) = target.serverCopyChunk(request)
         if (responseHeader.statusCode == NtStatus.STATUS_INVALID_PARAMETER.value) {
@@ -48,8 +54,17 @@ internal fun File.serverCopy(
             maxNumberOfChunks = response.chunksWritten
             maxChunkSize = response.chunkBytesWritten.coerceAtMost(response.totalBytesWritten)
             maxRequestSize = response.totalBytesWritten
+            if (maxNumberOfChunks <= 0L || maxChunkSize <= 0L || maxRequestSize <= 0L) {
+                throw SMBRuntimeException(
+                    "Invalid server copy limits: chunks=$maxNumberOfChunks, chunkSize=$maxChunkSize, requestSize=$maxRequestSize"
+                )
+            }
         } else {
-            totalBytesWritten += response.totalBytesWritten
+            val written = response.totalBytesWritten
+            if (written <= 0L) {
+                throw SMBRuntimeException("Server copy made no progress")
+            }
+            totalBytesWritten += written
             listener?.onProgressChanged(totalBytesWritten, length)
             if (totalBytesWritten >= length) {
                 break
