@@ -20,6 +20,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
 import me.zhanghai.android.files.BuildConfig
+import me.zhanghai.android.files.app.AppExecutors
 import me.zhanghai.android.files.provider.remote.IRemoteFileService
 import me.zhanghai.android.files.provider.remote.RemoteFileServiceInterface
 import me.zhanghai.android.files.provider.remote.RemoteFileSystemException
@@ -78,7 +79,7 @@ object LibSuFileServiceLauncher {
                             // handle errors during shell creation.
                             suspendCancellableCoroutine<Unit> { continuation ->
                                 // Shell.getShell(GetShellCallback) doesn't allow handling errors.
-                                val future = Shell.EXECUTOR.submit {
+                                val future = AppExecutors.ioExecutor.submit {
                                     try {
                                         Shell.getShell()
                                         if (continuation.isActive) {
