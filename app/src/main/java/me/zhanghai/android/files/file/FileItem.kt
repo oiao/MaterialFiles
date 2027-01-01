@@ -13,6 +13,7 @@ import java8.nio.file.attribute.BasicFileAttributes
 import kotlinx.parcelize.Parcelize
 import kotlinx.parcelize.WriteWith
 import me.zhanghai.android.files.filelist.getCollationKeyForFileName
+import me.zhanghai.android.files.filelist.getFileNameCollator
 import me.zhanghai.android.files.filelist.name
 import me.zhanghai.android.files.provider.common.AndroidFileTypeDetector
 import me.zhanghai.android.files.provider.common.isHidden
@@ -21,7 +22,6 @@ import me.zhanghai.android.files.provider.common.readSymbolicLinkByteString
 import me.zhanghai.android.files.util.ParcelableParceler
 import java.io.IOException
 import java.text.CollationKey
-import java.text.Collator
 
 @Parcelize
 data class FileItem(
@@ -46,7 +46,7 @@ data class FileItem(
 @WorkerThread
 @Throws(IOException::class)
 fun Path.loadFileItem(): FileItem {
-    val nameCollationKey = Collator.getInstance().getCollationKeyForFileName(name)
+    val nameCollationKey = getFileNameCollator().getCollationKeyForFileName(name)
     val attributes = readAttributes(BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
     val isHidden = isHidden
     if (!attributes.isSymbolicLink) {

@@ -5,9 +5,9 @@
 
 package me.zhanghai.android.files.filelist
 
-import android.os.AsyncTask
 import java8.nio.file.DirectoryIteratorException
 import java8.nio.file.Path
+import me.zhanghai.android.files.app.AppExecutors
 import me.zhanghai.android.files.file.FileItem
 import me.zhanghai.android.files.file.loadFileItem
 import me.zhanghai.android.files.provider.common.newDirectoryStream
@@ -16,18 +16,26 @@ import me.zhanghai.android.files.util.Failure
 import me.zhanghai.android.files.util.Loading
 import me.zhanghai.android.files.util.Stateful
 import me.zhanghai.android.files.util.Success
-import me.zhanghai.android.files.util.valueCompat
 import java.io.IOException
-import java.util.concurrent.ExecutorService
+import java.io.InterruptedIOException
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicLong
 
-class FileListLiveData(private val path: Path) : CloseableLiveData<Stateful<List<FileItem>>>() {
+class FileListLiveData(
+    private val path: Path,
+    private val sortOptionsProvider: () -> FileSortOptions? = { null }
+) : CloseableLiveData<Stateful<List<FileItem>>>() {
     private var future: Future<Unit>? = null
+
+    private val loadGeneration = AtomicLong()
 
     private val observer: PathObserver
 
     @Volatile
     private var isChangedWhileInactive = false
+
+    @Volatile
+    private var isClosed = false
 
     init {
         loadValue()
@@ -35,15 +43,30 @@ class FileListLiveData(private val path: Path) : CloseableLiveData<Stateful<List
     }
 
     fun loadValue() {
+        if (isClosed) {
+            return
+        }
+        val generation = loadGeneration.incrementAndGet()
         future?.cancel(true)
-        value = Loading(value?.value)
-        future = (AsyncTask.THREAD_POOL_EXECUTOR as ExecutorService).submit<Unit> {
-            val value = try {
+        val previousValue = value?.value
+        val sortOptions = sortOptionsProvider()
+        value = Loading(previousValue)
+        future = AppExecutors.ioExecutor.submit<Unit> {
+            if (Thread.currentThread().isInterrupted || loadGeneration.get() != generation) {
+                return@submit
+            }
+            val result = try {
                 path.newDirectoryStream().use { directoryStream ->
                     val fileList = mutableListOf<FileItem>()
-                    for (path in directoryStream) {
+                    for (childPath in directoryStream) {
+                        if (Thread.currentThread().isInterrupted ||
+                            loadGeneration.get() != generation) {
+                            return@submit
+                        }
                         try {
-                            fileList.add(path.loadFileItem())
+                            fileList.add(childPath.loadFileItem())
+                        } catch (e: InterruptedIOException) {
+                            return@submit
                         } catch (e: DirectoryIteratorException) {
                             // TODO: Ignoring such a file can be misleading and we need to support
                             //  files without information.
@@ -52,16 +75,35 @@ class FileListLiveData(private val path: Path) : CloseableLiveData<Stateful<List
                             e.printStackTrace()
                         }
                     }
+                    if (Thread.currentThread().isInterrupted ||
+                        loadGeneration.get() != generation) {
+                        return@submit
+                    }
+                    if (sortOptions != null && fileList.size > 1) {
+                        fileList.sortWith(sortOptions.createComparator())
+                    }
                     Success(fileList as List<FileItem>)
                 }
+            } catch (e: InterruptedException) {
+                return@submit
+            } catch (e: InterruptedIOException) {
+                return@submit
             } catch (e: Exception) {
-                Failure(valueCompat.value, e)
+                if (Thread.currentThread().isInterrupted || loadGeneration.get() != generation) {
+                    return@submit
+                }
+                Failure(previousValue, e)
             }
-            postValue(value)
+            if (!Thread.currentThread().isInterrupted && loadGeneration.get() == generation) {
+                postValue(result)
+            }
         }
     }
 
     private fun onChangeObserved() {
+        if (isClosed) {
+            return
+        }
         if (hasActiveObservers()) {
             loadValue()
         } else {
@@ -77,6 +119,8 @@ class FileListLiveData(private val path: Path) : CloseableLiveData<Stateful<List
     }
 
     override fun close() {
+        isClosed = true
+        loadGeneration.incrementAndGet()
         observer.close()
         future?.cancel(true)
     }

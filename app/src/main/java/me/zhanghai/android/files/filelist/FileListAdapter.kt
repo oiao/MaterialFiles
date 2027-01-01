@@ -156,9 +156,23 @@ class FileListAdapter(
     fun replaceListAndIsSearching(list: List<FileItem>, isSearching: Boolean) {
         val clear = this.isSearching != isSearching
         this.isSearching = isSearching
-        val sortedList = if (!isSearching) list.sortedWith(sortOptions.createComparator()) else list
+        val sortedList = if (!isSearching) {
+            val comparator = sortOptions.createComparator()
+            if (isSorted(list, comparator)) list else list.sortedWith(comparator)
+        } else {
+            list
+        }
         super.replace(sortedList, clear)
         rebuildFilePositionMap()
+    }
+
+    private fun isSorted(list: List<FileItem>, comparator: Comparator<FileItem>): Boolean {
+        for (index in 1..<list.size) {
+            if (comparator.compare(list[index - 1], list[index]) > 0) {
+                return false
+            }
+        }
+        return true
     }
 
     private fun rebuildFilePositionMap() {

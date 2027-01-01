@@ -11,9 +11,23 @@ import me.zhanghai.android.files.provider.common.ByteStringBuilder
 import me.zhanghai.android.files.provider.common.toByteString
 import java.text.CollationKey
 import java.text.Collator
+import java.util.Locale
 import kotlin.math.min
 
 private val COLLATION_SENTINEL = byteArrayOf(1, 1, 1)
+
+private val threadLocalFileNameCollator = ThreadLocal<Pair<Locale, Collator>>()
+
+fun getFileNameCollator(): Collator {
+    val locale = Locale.getDefault()
+    val cached = threadLocalFileNameCollator.get()
+    if (cached != null && cached.first == locale) {
+        return cached.second
+    }
+    val collator = Collator.getInstance(locale)
+    threadLocalFileNameCollator.set(locale to collator)
+    return collator
+}
 
 // @see https://github.com/GNOME/glib/blob/mainline/glib/gunicollate.c
 //      g_utf8_collate_key_for_filename()

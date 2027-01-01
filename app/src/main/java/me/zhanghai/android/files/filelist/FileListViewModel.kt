@@ -61,8 +61,14 @@ class FileListViewModel : ViewModel() {
         _searchStateLiveData.value = SearchState(false, "")
     }
 
-    private val _fileListLiveData =
-        FileListSwitchMapLiveData(currentPathLiveData, _searchStateLiveData)
+    private val _sortOptionsLiveData = FileSortOptionsLiveData(currentPathLiveData)
+    val sortOptionsLiveData: LiveData<FileSortOptions> = _sortOptionsLiveData
+    val sortOptions: FileSortOptions
+        get() = _sortOptionsLiveData.valueCompat
+
+    private val _fileListLiveData = FileListSwitchMapLiveData(
+        currentPathLiveData, _searchStateLiveData
+    ) { _sortOptionsLiveData.value }
     val fileListLiveData: LiveData<Stateful<List<FileItem>>>
         get() = _fileListLiveData
     val fileListStateful: Stateful<List<FileItem>>
@@ -107,11 +113,6 @@ class FileListViewModel : ViewModel() {
         set(value) {
             _viewTypeLiveData.putValue(value)
         }
-
-    private val _sortOptionsLiveData = FileSortOptionsLiveData(currentPathLiveData)
-    val sortOptionsLiveData: LiveData<FileSortOptions> = _sortOptionsLiveData
-    val sortOptions: FileSortOptions
-        get() = _sortOptionsLiveData.valueCompat
 
     fun setSortBy(by: By) = _sortOptionsLiveData.putBy(by)
 
@@ -243,7 +244,8 @@ class FileListViewModel : ViewModel() {
 
     private class FileListSwitchMapLiveData(
         private val pathLiveData: LiveData<Path>,
-        private val searchStateLiveData: LiveData<SearchState>
+        private val searchStateLiveData: LiveData<SearchState>,
+        private val sortOptionsProvider: () -> FileSortOptions?
     ) : MediatorLiveData<Stateful<List<FileItem>>>(), Closeable {
         private var liveData: CloseableLiveData<Stateful<List<FileItem>>>? = null
 
@@ -262,7 +264,7 @@ class FileListViewModel : ViewModel() {
             val liveData = if (searchState.isSearching) {
                 SearchFileListLiveData(path, searchState.query)
             } else {
-                FileListLiveData(path)
+                FileListLiveData(path, sortOptionsProvider)
             }
             this.liveData = liveData
             addSource(liveData) { value = it }

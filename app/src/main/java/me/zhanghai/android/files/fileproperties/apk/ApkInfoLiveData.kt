@@ -6,9 +6,9 @@
 package me.zhanghai.android.files.fileproperties.apk
 
 import android.content.pm.PackageManager
-import android.os.AsyncTask
 import android.os.Build
 import java8.nio.file.Path
+import me.zhanghai.android.files.app.AppExecutors
 import me.zhanghai.android.files.app.packageManager
 import me.zhanghai.android.files.fileproperties.PathObserverLiveData
 import me.zhanghai.android.files.util.Failure
@@ -18,7 +18,6 @@ import me.zhanghai.android.files.util.Success
 import me.zhanghai.android.files.util.getPackageArchiveInfoCompat
 import me.zhanghai.android.files.util.sha1Digest
 import me.zhanghai.android.files.util.toHexString
-import me.zhanghai.android.files.util.valueCompat
 import java.io.IOException
 
 class ApkInfoLiveData(path: Path) : PathObserverLiveData<Stateful<ApkInfo>>(path) {
@@ -28,8 +27,9 @@ class ApkInfoLiveData(path: Path) : PathObserverLiveData<Stateful<ApkInfo>>(path
     }
 
     override fun loadValue() {
-        value = Loading(value?.value)
-        AsyncTask.THREAD_POOL_EXECUTOR.execute {
+        val previousValue = value?.value
+        value = Loading(previousValue)
+        AppExecutors.ioExecutor.execute {
             val value = try {
                 // We must always pass in PackageManager.GET_SIGNATURES for
                 // PackageManager.getPackageArchiveInfo() to call
@@ -80,7 +80,7 @@ class ApkInfoLiveData(path: Path) : PathObserverLiveData<Stateful<ApkInfo>>(path
                 }
                 Success(apkInfo)
             } catch (e: Exception) {
-                Failure(valueCompat.value, e)
+                Failure(previousValue, e)
             }
             postValue(value)
         }

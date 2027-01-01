@@ -31,6 +31,11 @@ class ListDiffer<T>(
                 return
             }
             val oldList = _list
+            if (newList.size > oldList.size && isReferencePrefix(oldList, newList)) {
+                _list = newList
+                updateCallback.onInserted(oldList.size, newList.size - oldList.size)
+                return
+            }
             val result = DiffUtil.calculateDiff(object : DiffUtil.Callback() {
                 override fun getOldListSize(): Int {
                     return oldList.size
@@ -84,4 +89,13 @@ class ListDiffer<T>(
             _list = newList
             result.dispatchUpdatesTo(updateCallback)
         }
+
+    private fun isReferencePrefix(prefix: List<T>, list: List<T>): Boolean {
+        for (index in prefix.indices) {
+            if (prefix[index] !== list[index]) {
+                return false
+            }
+        }
+        return true
+    }
 }
