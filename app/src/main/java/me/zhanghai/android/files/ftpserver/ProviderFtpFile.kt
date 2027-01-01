@@ -7,8 +7,10 @@ package me.zhanghai.android.files.ftpserver
 
 import java8.nio.file.Path
 import java8.nio.file.StandardOpenOption
+import java8.nio.file.attribute.BasicFileAttributes
 import java8.nio.file.attribute.FileTime
 import java8.nio.file.attribute.PosixFileAttributeView
+import java8.nio.file.attribute.PosixFileAttributes
 import me.zhanghai.android.files.provider.common.createDirectory
 import me.zhanghai.android.files.provider.common.delete
 import me.zhanghai.android.files.provider.common.exists
@@ -24,6 +26,7 @@ import me.zhanghai.android.files.provider.common.newByteChannel
 import me.zhanghai.android.files.provider.common.newDirectoryStream
 import me.zhanghai.android.files.provider.common.newInputStream
 import me.zhanghai.android.files.provider.common.newOutputStream
+import me.zhanghai.android.files.provider.common.readAttributes
 import me.zhanghai.android.files.provider.common.setLastModifiedTime
 import me.zhanghai.android.files.provider.common.size
 import org.apache.ftpserver.ftplet.FtpFile
@@ -37,8 +40,37 @@ import java.nio.ByteBuffer
 class ProviderFtpFile(
     private val path: Path,
     private val relativePath: Path,
-    private val user: User
+    private val user: User,
+    private val cacheAttributes: Boolean = false
 ) : Comparable<ProviderFtpFile>, FtpFile {
+    @Volatile
+    private var cachedAttributes: BasicFileAttributes? = null
+
+    @Volatile
+    private var attributesLoaded = false
+
+    private fun getCachedAttributesOrNull(): BasicFileAttributes? {
+        if (!cacheAttributes) {
+            return null
+        }
+        if (attributesLoaded) {
+            return cachedAttributes
+        }
+        val attributes = try {
+            path.readAttributes(BasicFileAttributes::class.java)
+        } catch (e: IOException) {
+            null
+        }
+        cachedAttributes = attributes
+        attributesLoaded = true
+        return attributes
+    }
+
+    private fun invalidateCachedAttributes() {
+        attributesLoaded = false
+        cachedAttributes = null
+    }
+
     override fun getAbsolutePath(): String {
         val path = relativePath.toString()
         return "/$path"
@@ -51,11 +83,18 @@ class ProviderFtpFile(
 
     override fun isHidden(): Boolean = false
 
-    override fun isDirectory(): Boolean = path.isDirectory()
+    override fun isDirectory(): Boolean =
+        if (cacheAttributes) getCachedAttributesOrNull()?.isDirectory == true else path.isDirectory()
 
-    override fun isFile(): Boolean = path.isRegularFile()
+    override fun isFile(): Boolean =
+        if (cacheAttributes) {
+            getCachedAttributesOrNull()?.isRegularFile == true
+        } else {
+            path.isRegularFile()
+        }
 
-    override fun doesExist(): Boolean = path.exists()
+    override fun doesExist(): Boolean =
+        if (cacheAttributes) getCachedAttributesOrNull() != null else path.exists()
 
     override fun isReadable(): Boolean = path.isReadable
 
@@ -63,7 +102,7 @@ class ProviderFtpFile(
         if (user.authorize(WriteRequest(absolutePath)) == null) {
             return false
         }
-        return !path.exists() || path.isWritable
+        return !doesExist() || path.isWritable
     }
 
     override fun isRemovable(): Boolean {
@@ -76,8 +115,11 @@ class ProviderFtpFile(
         return path.parent.isWritable
     }
 
-    override fun getOwnerName(): String =
-        try {
+    override fun getOwnerName(): String {
+        if (cacheAttributes) {
+            (getCachedAttributesOrNull() as? PosixFileAttributes)?.owner()?.name?.let { return it }
+        }
+        return try {
             path.getOwner().name
         } catch (ignored: UnsupportedOperationException) {
             null
@@ -85,8 +127,12 @@ class ProviderFtpFile(
             e.printStackTrace()
             null
         } ?: "user"
+    }
 
     override fun getGroupName(): String {
+        if (cacheAttributes) {
+            (getCachedAttributesOrNull() as? PosixFileAttributes)?.group()?.name?.let { return it }
+        }
         val attributeView = path.getFileAttributeView(PosixFileAttributeView::class.java)
         return if (attributeView != null) {
             try {
@@ -102,13 +148,17 @@ class ProviderFtpFile(
 
     override fun getLinkCount(): Int = if (isDirectory) 3 else 1
 
-    override fun getLastModified(): Long =
-        try {
+    override fun getLastModified(): Long {
+        if (cacheAttributes) {
+            return getCachedAttributesOrNull()?.lastModifiedTime()?.toMillis() ?: 0
+        }
+        return try {
             path.getLastModifiedTime().toMillis()
         } catch (e: IOException) {
             e.printStackTrace()
             0
         }
+    }
 
     override fun setLastModified(time: Long): Boolean =
         if (!isWritable) {
@@ -116,6 +166,7 @@ class ProviderFtpFile(
         } else {
             try {
                 path.setLastModifiedTime(FileTime.fromMillis(time))
+                invalidateCachedAttributes()
                 true
             } catch (e: IOException) {
                 e.printStackTrace()
@@ -123,13 +174,17 @@ class ProviderFtpFile(
             }
         }
 
-    override fun getSize(): Long =
-        try {
+    override fun getSize(): Long {
+        if (cacheAttributes) {
+            return getCachedAttributesOrNull()?.size() ?: 0
+        }
+        return try {
             path.size()
         } catch (e: IOException) {
             e.printStackTrace()
             0
         }
+    }
 
     override fun getPhysicalFile(): Path = path
 
@@ -139,6 +194,7 @@ class ProviderFtpFile(
         } else {
             try {
                 path.createDirectory()
+                invalidateCachedAttributes()
                 true
             } catch (e: IOException) {
                 e.printStackTrace()
@@ -152,6 +208,7 @@ class ProviderFtpFile(
         } else {
             try {
                 path.delete()
+                invalidateCachedAttributes()
                 true
             } catch (e: IOException) {
                 e.printStackTrace()
@@ -163,9 +220,11 @@ class ProviderFtpFile(
         if (!(isRemovable && destination.isWritable)) {
             return false
         }
-        val targetPath = (destination as ProviderFtpFile).path
+        val targetFtpFile = destination as ProviderFtpFile
         return try {
-            path.moveTo(targetPath)
+            path.moveTo(targetFtpFile.path)
+            invalidateCachedAttributes()
+            targetFtpFile.invalidateCachedAttributes()
             true
         } catch (e: IOException) {
             e.printStackTrace()
@@ -180,9 +239,15 @@ class ProviderFtpFile(
             e.printStackTrace()
             return null
         }
-        return directoryStream.map {
-            ProviderFtpFile(path.resolve(it), relativePath.resolve(it), user)
-        }.sorted()
+        return directoryStream.use { stream ->
+            stream.map {
+                val resolvedPath = path.resolve(it)
+                val childName = resolvedPath.fileName ?: it
+                ProviderFtpFile(
+                    resolvedPath, relativePath.resolve(childName), user, cacheAttributes = true
+                )
+            }.sorted()
+        }
     }
 
     @Throws(IOException::class)
@@ -190,6 +255,7 @@ class ProviderFtpFile(
         if (!isWritable) {
             throw IOException("Not writable: $absolutePath")
         }
+        invalidateCachedAttributes()
         return if (offset == 0L) {
             path.newOutputStream()
         } else {

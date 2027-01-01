@@ -9,6 +9,7 @@ import android.os.AsyncTask
 import jcifs.context.SingletonContext
 import jcifs.smb.SmbException
 import jcifs.smb.SmbFile
+import me.zhanghai.android.files.provider.smb.client.JcifsInitializer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -43,6 +44,7 @@ class LanSmbServerListLiveData : CloseableLiveData<Stateful<List<LanSmbServer>>>
         value = Loading(value?.value)
         loadFuture = (AsyncTask.THREAD_POOL_EXECUTOR as ExecutorService).submit {
             try {
+                JcifsInitializer.ensureInitialized()
                 val newServerSet = mutableSetOf<LanSmbServer>()
                 Executors.newFixedThreadPool(60).asCoroutineDispatcher().use { dispatcher ->
                     runBlocking(dispatcher) {

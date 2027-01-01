@@ -27,27 +27,26 @@ private val ENCRYPTED_BYTES_MAGIC = byteArrayOf(
 ) // M F E 1
 private val keyLock = Any()
 
+class PreferenceEncryptionException(message: String, cause: Throwable? = null) :
+    IllegalStateException(message, cause)
+
+fun ByteArray.isEncryptedForPreferenceStorage(): Boolean = startsWithEncryptedMagic()
+
+fun String.isEncryptedForPreferenceStorage(): Boolean = startsWith(ENCRYPTED_STRING_PREFIX)
+
 fun ByteArray.encryptForPreferenceStorage(): ByteArray {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
         return this
     }
-    return try {
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-        val iv = cipher.iv
-        val cipherText = cipher.doFinal(this)
-        ByteBuffer.allocate(
-            ENCRYPTED_BYTES_MAGIC.size + 1 + iv.size + cipherText.size
-        ).apply {
-            put(ENCRYPTED_BYTES_MAGIC)
-            put(iv.size.toByte())
-            put(iv)
-            put(cipherText)
-        }.array()
-    } catch (e: Exception) {
-        e.printStackTrace()
-        this
+    var lastException: Exception? = null
+    repeat(2) {
+        try {
+            return encryptPreferenceBytes(this, getOrCreateSecretKey())
+        } catch (e: Exception) {
+            lastException = e
+        }
     }
+    throw PreferenceEncryptionException("Failed to encrypt preference bytes", lastException)
 }
 
 fun ByteArray.decryptForPreferenceStorageIfNeeded(): ByteArray? {
@@ -58,23 +57,7 @@ fun ByteArray.decryptForPreferenceStorageIfNeeded(): ByteArray? {
         return null
     }
     return try {
-        val buffer = ByteBuffer.wrap(this)
-        val magic = ByteArray(ENCRYPTED_BYTES_MAGIC.size)
-        buffer.get(magic)
-        val ivSize = buffer.get().toInt() and 0xFF
-        check(ivSize in 1..32) { "Invalid IV length: $ivSize" }
-        check(buffer.remaining() > ivSize) { "Invalid encrypted payload" }
-        val iv = ByteArray(ivSize)
-        buffer.get(iv)
-        val cipherText = ByteArray(buffer.remaining())
-        buffer.get(cipherText)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(
-            Cipher.DECRYPT_MODE,
-            getOrCreateSecretKey(),
-            GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
-        )
-        cipher.doFinal(cipherText)
+        decryptPreferenceBytes(this, getOrCreateSecretKey())
     } catch (e: Exception) {
         e.printStackTrace()
         null
@@ -85,11 +68,7 @@ fun String.encryptForPreferenceStorage(): String =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
         val plainBytes = toByteArray(StandardCharsets.UTF_8)
         val encryptedBytes = plainBytes.encryptForPreferenceStorage()
-        if (encryptedBytes === plainBytes || encryptedBytes.contentEquals(plainBytes)) {
-            this
-        } else {
-            ENCRYPTED_STRING_PREFIX + encryptedBytes.toBase64().value
-        }
+        ENCRYPTED_STRING_PREFIX + encryptedBytes.toBase64().value
     } else {
         this
     }
@@ -103,6 +82,50 @@ fun String.decryptForPreferenceStorageIfNeeded(): String? {
         val decrypted = encryptedBase64.asBase64().toByteArray()
             .decryptForPreferenceStorageIfNeeded() ?: return null
         decrypted.toString(StandardCharsets.UTF_8)
+    } catch (e: Exception) {
+        e.printStackTrace()
+        null
+    }
+}
+
+@Throws(GeneralSecurityException::class)
+internal fun encryptPreferenceBytes(plainBytes: ByteArray, secretKey: SecretKey): ByteArray {
+    val cipher = Cipher.getInstance(TRANSFORMATION)
+    cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+    val iv = cipher.iv
+    val cipherText = cipher.doFinal(plainBytes)
+    return ByteBuffer.allocate(
+        ENCRYPTED_BYTES_MAGIC.size + 1 + iv.size + cipherText.size
+    ).apply {
+        put(ENCRYPTED_BYTES_MAGIC)
+        put(iv.size.toByte())
+        put(iv)
+        put(cipherText)
+    }.array()
+}
+
+internal fun decryptPreferenceBytes(encryptedBytes: ByteArray, secretKey: SecretKey): ByteArray? {
+    if (!encryptedBytes.startsWithEncryptedMagic()) {
+        return encryptedBytes
+    }
+    return try {
+        val buffer = ByteBuffer.wrap(encryptedBytes)
+        val magic = ByteArray(ENCRYPTED_BYTES_MAGIC.size)
+        buffer.get(magic)
+        val ivSize = buffer.get().toInt() and 0xFF
+        check(ivSize in 1..32) { "Invalid IV length: $ivSize" }
+        check(buffer.remaining() > ivSize) { "Invalid encrypted payload" }
+        val iv = ByteArray(ivSize)
+        buffer.get(iv)
+        val cipherText = ByteArray(buffer.remaining())
+        buffer.get(cipherText)
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            secretKey,
+            GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
+        )
+        cipher.doFinal(cipherText)
     } catch (e: Exception) {
         e.printStackTrace()
         null
