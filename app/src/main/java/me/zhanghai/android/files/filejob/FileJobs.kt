@@ -41,6 +41,7 @@ import me.zhanghai.android.files.filelist.OpenFileAsDialogActivity
 import me.zhanghai.android.files.filelist.OpenFileAsDialogFragment
 import me.zhanghai.android.files.provider.archive.archiveFile
 import me.zhanghai.android.files.provider.archive.archiver.ArchiveWriter
+import me.zhanghai.android.files.provider.archive.closeArchiveReadSession
 import me.zhanghai.android.files.provider.archive.createArchiveRootPath
 import me.zhanghai.android.files.provider.archive.isArchivePath
 import me.zhanghai.android.files.provider.common.ByteString
@@ -751,14 +752,20 @@ class CopyFileJob(private val sources: List<Path>, private val targetDirectory: 
         )
         val transferInfo = TransferInfo(scanInfo, targetDirectory)
         val actionAllInfo = ActionAllInfo()
-        for (source in sources) {
-            val target = if (source.parent == targetDirectory) {
-                getTargetPathForDuplicate(source)
-            } else {
-                targetDirectory.resolveForeign(getTargetFileName(source))
+        try {
+            for (source in sources) {
+                val target = if (source.parent == targetDirectory) {
+                    getTargetPathForDuplicate(source)
+                } else {
+                    targetDirectory.resolveForeign(getTargetFileName(source))
+                }
+                copyRecursively(source, target, isExtract, transferInfo, actionAllInfo)
+                throwIfInterrupted()
             }
-            copyRecursively(source, target, isExtract, transferInfo, actionAllInfo)
-            throwIfInterrupted()
+        } finally {
+            if (isExtract) {
+                sources.forEach { it.closeArchiveReadSession() }
+            }
         }
     }
 

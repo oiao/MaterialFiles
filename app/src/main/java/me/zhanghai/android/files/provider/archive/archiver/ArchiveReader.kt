@@ -94,36 +94,80 @@ object ArchiveReader {
         val (archive, closeable) = openArchive(file, passwords)
         return closeable.use {
             buildList {
+                var index = 0
                 while (true) {
-                    this += archive.readEntry(charset) ?: break
+                    this += archive.readEntry(charset, index++) ?: break
                 }
             }
         }
     }
 
     @Throws(IOException::class)
-    fun newInputStream(file: Path, passwords: List<String>, entry: ReadArchive.Entry): InputStream? {
+    fun openSession(file: Path, passwords: List<String>): Session {
         val charset = archiveFileNameCharset
         val (archive, closeable) = openArchive(file, passwords)
+        return Session(archive, closeable, charset)
+    }
+
+    @Throws(IOException::class)
+    fun newInputStream(file: Path, passwords: List<String>, entry: ReadArchive.Entry): InputStream? {
+        val session = openSession(file, passwords)
         var successful = false
         return try {
-            while (true) {
-                val currentEntry = archive.readEntry(charset) ?: break
-                if (currentEntry.name != entry.name) {
-                    continue
-                }
+            val stream = session.advanceTo(entry)
+            if (stream != null) {
                 successful = true
-                break
-            }
-            if (successful) {
-                CloseableInputStream(archive.newDataInputStream(), closeable)
+                CloseableInputStream(stream, session)
             } else {
                 null
             }
         } finally {
             if (!successful) {
-                closeable.close()
+                session.close()
             }
+        }
+    }
+
+    class Session internal constructor(
+        private val archive: ReadArchive,
+        private val closeable: Closeable,
+        private val charset: Charset
+    ) : Closeable {
+        var nextEntryIndex: Int = 0
+            private set
+
+        @Volatile
+        private var closed = false
+
+        @Throws(IOException::class)
+        fun advanceTo(targetEntry: ReadArchive.Entry): InputStream? {
+            while (true) {
+                val currentIndex = nextEntryIndex
+                val currentEntry = archive.readEntry(charset, currentIndex) ?: return null
+                nextEntryIndex = currentIndex + 1
+                if (targetEntry.index >= 0) {
+                    if (currentIndex == targetEntry.index) {
+                        return if (currentEntry.name == targetEntry.name) {
+                            archive.newDataInputStream()
+                        } else {
+                            null
+                        }
+                    }
+                    if (currentIndex > targetEntry.index) {
+                        return null
+                    }
+                } else if (currentEntry.name == targetEntry.name) {
+                    return archive.newDataInputStream()
+                }
+            }
+        }
+
+        override fun close() {
+            if (closed) {
+                return
+            }
+            closed = true
+            closeable.close()
         }
     }
 
