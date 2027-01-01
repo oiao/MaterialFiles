@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
+import me.zhanghai.android.files.BuildConfig
 import me.zhanghai.android.files.provider.remote.IRemoteFileService
 import me.zhanghai.android.files.provider.remote.RemoteFileServiceInterface
 import me.zhanghai.android.files.provider.remote.RemoteFileSystemException
@@ -32,24 +33,35 @@ object LibSuFileServiceLauncher {
     private val lock = Any()
 
     init {
-        Shell.enableVerboseLogging = true
+        Shell.enableVerboseLogging = BuildConfig.DEBUG
         Shell.setDefaultBuilder(
             Shell.Builder.create()
                 .setInitializers(LibSuShellInitializer::class.java)
-                .setFlags(Shell.FLAG_MOUNT_MASTER or Shell.FLAG_REDIRECT_STDERR)
+                .setFlags(Shell.FLAG_MOUNT_MASTER)
                 .setTimeout(TimeUnit.MILLISECONDS.toSeconds(RootFileService.TIMEOUT_MILLIS))
         )
     }
 
-    fun isSuAvailable(): Boolean =
+    fun isSuAvailable(): Boolean {
         // @see com.topjohnwu.superuser.Shell.rootAccess
-        try {
-            Runtime.getRuntime().exec("su --version")
-            true
+        val process = try {
+            Runtime.getRuntime().exec(arrayOf("su", "--version"))
         } catch (e: IOException) {
             // java.io.IOException: Cannot run program "su": error=2, No such file or directory
-            false
+            return false
         }
+        try {
+            process.inputStream.close()
+        } catch (_: IOException) {}
+        try {
+            process.errorStream.close()
+        } catch (_: IOException) {}
+        try {
+            process.outputStream.close()
+        } catch (_: IOException) {}
+        process.destroy()
+        return true
+    }
 
     @Throws(RemoteFileSystemException::class)
     fun launchService(): IRemoteFileService {
@@ -66,15 +78,28 @@ object LibSuFileServiceLauncher {
                             // handle errors during shell creation.
                             suspendCancellableCoroutine<Unit> { continuation ->
                                 // Shell.getShell(GetShellCallback) doesn't allow handling errors.
-                                Shell.EXECUTOR.submit {
+                                val future = Shell.EXECUTOR.submit {
                                     try {
                                         Shell.getShell()
-                                        continuation.resume(Unit)
+                                        if (continuation.isActive) {
+                                            continuation.resume(Unit)
+                                        }
                                     } catch (e: NoShellException) {
-                                        continuation.resumeWithException(
-                                            RemoteFileSystemException(e)
-                                        )
+                                        if (continuation.isActive) {
+                                            continuation.resumeWithException(
+                                                RemoteFileSystemException(e)
+                                            )
+                                        }
+                                    } catch (e: Throwable) {
+                                        if (continuation.isActive) {
+                                            continuation.resumeWithException(
+                                                RemoteFileSystemException(e)
+                                            )
+                                        }
                                     }
+                                }
+                                continuation.invokeOnCancellation {
+                                    future.cancel(true)
                                 }
                             }
                             suspendCancellableCoroutine { continuation ->
@@ -84,6 +109,10 @@ object LibSuFileServiceLauncher {
                                         name: ComponentName,
                                         service: IBinder
                                     ) {
+                                        if (!continuation.isActive) {
+                                            RootService.unbind(this)
+                                            return
+                                        }
                                         val serviceInterface =
                                             IRemoteFileService.Stub.asInterface(service)
                                         continuation.resume(serviceInterface)

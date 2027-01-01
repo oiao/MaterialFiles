@@ -147,7 +147,7 @@ dependencies {
         exclude group: 'org.ogce', module: 'xpp3'
     }
     implementation 'com.github.chrisbanes:PhotoView:2.3.0'
-    implementation 'com.github.topjohnwu.libsu:service:5.2.2'
+    implementation 'com.github.topjohnwu.libsu:service:6.0.0'
 }
 
 dependencies {
