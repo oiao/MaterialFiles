@@ -33,4 +33,20 @@ public class ShareAccessor {
                 inputData, -1);
         return share.receive(future, "IOCTL", fileId, statusHandler, timeout);
     }
+
+    public static int getReadBufferSize(@NonNull Share share) {
+        return share.getReadBufferSize();
+    }
+
+    public static int getWriteBufferSize(@NonNull Share share) {
+        return share.getWriteBufferSize();
+    }
+
+    public static long getReadTimeout(@NonNull Share share) {
+        return share.getReadTimeout();
+    }
+
+    public static long getWriteTimeout(@NonNull Share share) {
+        return share.getTreeConnect().getConfig().getWriteTimeout();
+    }
 }
