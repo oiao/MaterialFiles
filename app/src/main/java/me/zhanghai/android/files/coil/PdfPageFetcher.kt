@@ -51,7 +51,7 @@ class PdfPageFetcher(
                         "PDF page $pageIndex width $srcWidth isn't greater than 0"
                     }
                     val srcHeight = page.height
-                    check(srcWidth > 0) {
+                    check(srcHeight > 0) {
                         "PDF page $pageIndex height $srcHeight isn't greater than 0"
                     }
                     val dstWidth = options.size.widthPx(options.scale) { srcWidth }
@@ -68,8 +68,8 @@ class PdfPageFetcher(
                     } else {
                         rawScale
                     }
-                    val width = (scale * srcWidth).roundToInt()
-                    val height = (scale * srcHeight).roundToInt()
+                    val width = (scale * srcWidth).roundToInt().coerceAtLeast(1)
+                    val height = (scale * srcHeight).roundToInt().coerceAtLeast(1)
                     val config = options.config.toSoftware()
                     val bitmap = createBitmap(width, height, config)
                     val backgroundColor = options.parameters.pdfBackgroundColor() ?: Color.WHITE

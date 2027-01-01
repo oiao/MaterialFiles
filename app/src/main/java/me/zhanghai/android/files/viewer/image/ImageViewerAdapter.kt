@@ -20,7 +20,10 @@ import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView
 import com.davemorrissey.labs.subscaleview.SubsamplingScaleImageView.DefaultOnImageEventListener
 import java8.nio.file.Path
 import java8.nio.file.attribute.BasicFileAttributes
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.zhanghai.android.files.coil.fadeIn
@@ -32,6 +35,7 @@ import me.zhanghai.android.files.file.fileProviderUri
 import me.zhanghai.android.files.provider.common.AndroidFileTypeDetector
 import me.zhanghai.android.files.provider.common.newInputStream
 import me.zhanghai.android.files.provider.common.readAttributes
+import me.zhanghai.android.files.provider.linux.isLinuxPath
 import me.zhanghai.android.files.ui.SimpleAdapter
 import me.zhanghai.android.files.util.fadeInUnsafe
 import me.zhanghai.android.files.util.fadeOutUnsafe
@@ -56,30 +60,39 @@ class ImageViewerAdapter(
         val binding = holder.binding
         binding.image.setOnPhotoTapListener { view, _, _ -> listener(view) }
         binding.largeImage.setOnClickListener(listener)
-        loadImage(binding, path)
+        loadImage(holder, path)
     }
 
     override fun onViewRecycled(holder: ViewHolder) {
         super.onViewRecycled(holder)
 
+        holder.loadJob?.cancel()
+        holder.loadJob = null
         val binding = holder.binding
         binding.image.dispose()
         binding.largeImage.recycle()
     }
 
-    private fun loadImage(binding: ImageViewerItemBinding, path: Path) {
+    private fun loadImage(holder: ViewHolder, path: Path) {
+        holder.loadJob?.cancel()
+        val binding = holder.binding
         binding.progress.fadeInUnsafe(true)
         binding.errorText.fadeOutUnsafe()
+        binding.image.dispose()
+        binding.largeImage.recycle()
         binding.image.isVisible = false
         binding.largeImage.isVisible = false
-        lifecycleOwner.lifecycleScope.launch {
+        holder.loadJob = lifecycleOwner.lifecycleScope.launch {
             val imageInfo = try {
                 withContext(Dispatchers.IO) { path.loadImageInfo() }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
                 showError(binding, e)
                 return@launch
             }
+            ensureActive()
             loadImageWithInfo(binding, path, imageInfo)
         }
     }
@@ -87,8 +100,16 @@ class ImageViewerAdapter(
     private fun Path.loadImageInfo(): ImageInfo {
         val attributes = readAttributes(BasicFileAttributes::class.java)
         val mimeType = AndroidFileTypeDetector.getMimeType(this, attributes).asMimeType()
+        if (mimeType == MimeType.IMAGE_SVG_XML) {
+            return ImageInfo(attributes, -1, -1, mimeType)
+        }
         val bitmapOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        newInputStream().use { BitmapFactory.decodeStream(it, null, bitmapOptions) }
+        val localFile = if (isLinuxPath) toFile() else null
+        if (localFile != null && localFile.canRead()) {
+            BitmapFactory.decodeFile(localFile.path, bitmapOptions)
+        } else {
+            newInputStream().use { BitmapFactory.decodeStream(it, null, bitmapOptions) }
+        }
         return ImageInfo(
             attributes, bitmapOptions.outWidth, bitmapOptions.outHeight,
             bitmapOptions.outMimeType?.asMimeTypeOrNull() ?: mimeType
@@ -146,7 +167,7 @@ class ImageViewerAdapter(
                 return false
             }
             // 4 bytes per pixel for ARGB_8888.
-            if (width * height * 4 > MAX_BITMAP_SIZE) {
+            if (width.toLong() * height.toLong() * 4L > MAX_BITMAP_SIZE) {
                 return true
             }
             if (width > 2048 || height > 2048) {
@@ -183,7 +204,9 @@ class ImageViewerAdapter(
         private const val MAX_BITMAP_SIZE = 100 * 1024 * 1024
     }
 
-    class ViewHolder(val binding: ImageViewerItemBinding) : RecyclerView.ViewHolder(binding.root)
+    class ViewHolder(val binding: ImageViewerItemBinding) : RecyclerView.ViewHolder(binding.root) {
+        var loadJob: Job? = null
+    }
 
     private class ImageInfo(
         val attributes: BasicFileAttributes,
