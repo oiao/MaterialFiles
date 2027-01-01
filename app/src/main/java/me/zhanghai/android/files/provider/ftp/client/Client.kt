@@ -9,6 +9,7 @@ import java8.nio.file.Path as Java8Path
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.time.Duration
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.chrono.IsoChronology
@@ -16,7 +17,11 @@ import java.time.format.DateTimeFormatter
 import java.util.Collections
 import java.util.Locale
 import java.util.WeakHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java8.nio.channels.SeekableByteChannel
+import me.zhanghai.android.files.provider.common.AbortableOutputStream
 import me.zhanghai.android.files.provider.common.DelegateInputStream
 import me.zhanghai.android.files.provider.common.DelegateOutputStream
 import me.zhanghai.android.files.provider.common.LocalWatchService
@@ -30,6 +35,17 @@ import org.apache.commons.net.ftp.FTPReply
 import org.apache.commons.net.ftp.FTPSClient
 
 object Client {
+    private const val CONNECT_TIMEOUT_MILLIS = 15_000
+    private const val SOCKET_TIMEOUT_MILLIS = 30_000
+    private const val DATA_TIMEOUT_MILLIS = 60_000L
+    private const val CONTROL_KEEP_ALIVE_SECONDS = 60L
+    private const val CONTROL_KEEP_ALIVE_REPLY_TIMEOUT_SECONDS = 10L
+    private const val TRANSFER_BUFFER_SIZE = 256 * 1024
+    private const val DATA_SOCKET_BUFFER_SIZE = 512 * 1024
+    private const val MAX_IDLE_CLIENTS_PER_AUTHORITY = 4
+    private const val IDLE_CLIENT_TIMEOUT_NANOS = 60_000_000_000L
+    private const val IDLE_EVICTION_INTERVAL_SECONDS = 30L
+
     private val TIMESTAMP_FORMATTER =
         DateTimeFormatter.ofPattern("yyyyMMddHHmmss", Locale.ROOT)
             .withChronology(IsoChronology.INSTANCE)
@@ -38,16 +54,72 @@ object Client {
     @Volatile
     lateinit var authenticator: Authenticator
 
-    private val clientPool = mutableMapOf<Authority, MutableList<FTPClient>>()
+    private data class PooledClient(
+        val client: FTPClient,
+        val idleSinceNanos: Long
+    )
+
+    private val clientPool = mutableMapOf<Authority, ArrayDeque<PooledClient>>()
 
     private val directoryFilesCache = Collections.synchronizedMap(WeakHashMap<Path, FTPFile>())
+
+    private val cleanupExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "FtpClient-Cleanup").apply { isDaemon = true }
+    }
+
+    init {
+        cleanupExecutor.scheduleWithFixedDelay(
+            ::evictIdleClients,
+            IDLE_EVICTION_INTERVAL_SECONDS,
+            IDLE_EVICTION_INTERVAL_SECONDS,
+            TimeUnit.SECONDS
+        )
+    }
+
+    private fun evictIdleClients() {
+        val now = System.nanoTime()
+        val expired = mutableListOf<FTPClient>()
+        synchronized(clientPool) {
+            val iterator = clientPool.entries.iterator()
+            while (iterator.hasNext()) {
+                val queue = iterator.next().value
+                while (queue.isNotEmpty() &&
+                    now - queue.first().idleSinceNanos >= IDLE_CLIENT_TIMEOUT_NANOS
+                ) {
+                    expired += queue.removeFirst().client
+                }
+                if (queue.isEmpty()) {
+                    iterator.remove()
+                }
+            }
+        }
+        for (client in expired) {
+            closeClient(client)
+        }
+    }
+
+    fun disconnect(authority: Authority) {
+        val removed = synchronized(clientPool) {
+            clientPool.remove(authority)?.map { it.client }.orEmpty()
+        }
+        synchronized(directoryFilesCache) {
+            directoryFilesCache.keys.removeAll { it.authority == authority }
+        }
+        if (removed.isNotEmpty()) {
+            cleanupExecutor.execute {
+                for (client in removed) {
+                    closeClient(client)
+                }
+            }
+        }
+    }
 
     @Throws(IOException::class)
     private fun acquireClient(authority: Authority): FTPClient {
         while (true) {
             val client = acquireClientUnchecked(authority) ?: break
             if (!client.isConnected) {
-                client.disconnect()
+                closeClientAsync(client)
                 continue
             }
             val isAlive = try {
@@ -57,7 +129,7 @@ object Client {
                 false
             }
             if (!isAlive) {
-                closeClient(client)
+                closeClientAsync(client)
                 continue
             }
             return client
@@ -65,15 +137,31 @@ object Client {
         return createClient(authority)
     }
 
-    private fun acquireClientUnchecked(authority: Authority): FTPClient? =
-        synchronized(clientPool) {
-            val pooledClients = clientPool[authority] ?: return null
-            pooledClients.removeLastOrNull().also {
-                if (pooledClients.isEmpty()) {
-                    clientPool -= authority
+    private fun acquireClientUnchecked(authority: Authority): FTPClient? {
+        val now = System.nanoTime()
+        val expired = mutableListOf<FTPClient>()
+        val selected = synchronized(clientPool) {
+            val queue = clientPool[authority] ?: return null
+            while (queue.isNotEmpty() &&
+                now - queue.first().idleSinceNanos >= IDLE_CLIENT_TIMEOUT_NANOS
+            ) {
+                expired += queue.removeFirst().client
+            }
+            val pooled = queue.removeLastOrNull()
+            if (queue.isEmpty()) {
+                clientPool -= authority
+            }
+            pooled?.client
+        }
+        if (expired.isNotEmpty()) {
+            cleanupExecutor.execute {
+                for (client in expired) {
+                    closeClient(client)
                 }
             }
         }
+        return selected
+    }
 
     @Throws(IOException::class)
     private fun createClient(authority: Authority): FTPClient {
@@ -81,11 +169,24 @@ object Client {
             ?: throw IOException("No password found for $authority")
         return authority.protocol.createClient().apply {
             configure(FTPClientConfig(""))
+            connectTimeout = CONNECT_TIMEOUT_MILLIS
+            defaultTimeout = SOCKET_TIMEOUT_MILLIS
+            setDataTimeout(Duration.ofMillis(DATA_TIMEOUT_MILLIS))
+            setControlKeepAliveTimeout(Duration.ofSeconds(CONTROL_KEEP_ALIVE_SECONDS))
+            setControlKeepAliveReplyTimeout(
+                Duration.ofSeconds(CONTROL_KEEP_ALIVE_REPLY_TIMEOUT_SECONDS)
+            )
+            bufferSize = TRANSFER_BUFFER_SIZE
+            setSendDataSocketBufferSize(DATA_SOCKET_BUFFER_SIZE)
+            setReceieveDataSocketBufferSize(DATA_SOCKET_BUFFER_SIZE)
             // This has to be set before connect().
             controlEncoding = authority.encoding
             listHiddenFiles = true
             connect(authority.host, authority.port)
             try {
+                soTimeout = SOCKET_TIMEOUT_MILLIS
+                keepAlive = true
+                tcpNoDelay = true
                 if (!FTPReply.isPositiveCompletion(replyCode)) {
                     throwNegativeReplyCodeException()
                 }
@@ -93,7 +194,7 @@ object Client {
                     throwNegativeReplyCodeException()
                 }
             } catch (t: Throwable) {
-                disconnect()
+                disconnectQuietly(this)
                 throw t
             }
             // This has to be called after connect() despite being entirely local.
@@ -117,35 +218,60 @@ object Client {
     }
 
     private fun releaseClient(authority: Authority, client: FTPClient) {
+        client.restartOffset = 0L
         if (!client.isConnected) {
-            client.disconnect()
+            closeClientAsync(client)
             return
         }
-        // FIXME: Disconnect clients based on time.
-        if (false) {
-            closeClient(client)
-            return
+        val evicted = synchronized(clientPool) {
+            val queue = clientPool.getOrPut(authority) { ArrayDeque() }
+            queue.addLast(PooledClient(client, System.nanoTime()))
+            if (queue.size > MAX_IDLE_CLIENTS_PER_AUTHORITY) {
+                queue.removeFirst().client
+            } else {
+                null
+            }
         }
-        synchronized(clientPool) {
-            clientPool.getOrPut(authority) { mutableListOf() } += client
+        if (evicted != null) {
+            closeClientAsync(evicted)
         }
+    }
+
+    private fun closeClientAsync(client: FTPClient) {
+        cleanupExecutor.execute { closeClient(client) }
     }
 
     private fun closeClient(client: FTPClient) {
         try {
-            client.logout()
-        } catch (e: IOException) {
-            e.printStackTrace()
+            if (client.isConnected) {
+                client.logout()
+            }
+        } catch (_: Throwable) {
         }
-        client.disconnect()
+        disconnectQuietly(client)
+    }
+
+    private fun disconnectQuietly(client: FTPClient) {
+        try {
+            client.disconnect()
+        } catch (_: Throwable) {
+        }
     }
 
     private inline fun <R> useClient(authority: Authority, block: (FTPClient) -> R): R {
         val client = acquireClient(authority)
+        var keepClient = false
         try {
-            return block(client)
+            return block(client).also { keepClient = true }
+        } catch (e: NegativeReplyCodeException) {
+            keepClient = true
+            throw e
         } finally {
-            releaseClient(authority, client)
+            if (keepClient) {
+                releaseClient(authority, client)
+            } else {
+                closeClientAsync(client)
+            }
         }
     }
 
@@ -223,9 +349,14 @@ object Client {
         val authority = path.authority
         val client = acquireClient(authority)
         val inputStream = try {
+            client.restartOffset = 0L
             client.retrieveFileStream(path.remotePath) ?: client.throwNegativeReplyCodeException()
         } catch (t: Throwable) {
-            releaseClient(authority, client)
+            if (t is NegativeReplyCodeException) {
+                releaseClient(authority, client)
+            } else {
+                closeClientAsync(client)
+            }
             throw t
         }
         return CompletePendingCommandInputStream(inputStream, authority, client)
@@ -284,12 +415,29 @@ object Client {
     fun openByteChannel(path: Path, isAppend: Boolean): SeekableByteChannel {
         val authority = path.authority
         val client = acquireClient(authority)
-        if (!client.hasFeature(FTPCmd.REST)) {
+        val hasRest = try {
+            client.hasFeature(FTPCmd.REST)
+        } catch (t: Throwable) {
+            closeClientAsync(client)
+            throw t
+        }
+        if (!hasRest) {
+            releaseClient(authority, client)
             throw IOException("Missing feature ${FTPCmd.REST.command}")
         }
         return NotifyEntryModifiedSeekableByteChannel(
             FileByteChannel(
-                client, { releaseClient(authority, client) }, path.remotePath, isAppend
+                client = client,
+                releaseClient = { ftpClient, broken ->
+                    if (broken) {
+                        closeClientAsync(ftpClient)
+                    } else {
+                        releaseClient(authority, ftpClient)
+                    }
+                },
+                invalidateCache = { directoryFilesCache -= path },
+                path = path.remotePath,
+                isAppend = isAppend
             ), path as Java8Path
         )
     }
@@ -302,21 +450,47 @@ object Client {
                 client.throwNegativeReplyCodeException()
             }
         }
+        directoryFilesCache -= path
         LocalWatchService.onEntryModified(path as Java8Path)
     }
 
     @Throws(IOException::class)
-    fun storeFile(path: Path): OutputStream {
+    fun storeFile(path: Path, appendOffset: Long = 0L): OutputStream {
         val authority = path.authority
         val client = acquireClient(authority)
         val outputStream = try {
-            client.storeFileStream(path.remotePath) ?: client.throwNegativeReplyCodeException()
+            if (appendOffset > 0L) {
+                val restStream = if (client.hasFeature(FTPCmd.REST)) {
+                    client.restartOffset = appendOffset
+                    client.storeFileStream(path.remotePath)
+                } else {
+                    null
+                }
+                if (restStream != null) {
+                    restStream
+                } else {
+                    client.restartOffset = 0L
+                    client.appendFileStream(path.remotePath)
+                        ?: client.throwNegativeReplyCodeException()
+                }
+            } else {
+                client.restartOffset = 0L
+                client.storeFileStream(path.remotePath)
+                    ?: client.throwNegativeReplyCodeException()
+            }
         } catch (t: Throwable) {
-            releaseClient(authority, client)
+            client.restartOffset = 0L
+            if (t is NegativeReplyCodeException) {
+                releaseClient(authority, client)
+            } else {
+                closeClientAsync(client)
+            }
             throw t
         }
+        directoryFilesCache -= path
         return NotifyEntryModifiedOutputStream(
-            CompletePendingCommandOutputStream(outputStream, authority, client), path as Java8Path
+            CompletePendingCommandOutputStream(outputStream, authority, client, path),
+            path as Java8Path
         )
     }
 
@@ -331,18 +505,33 @@ object Client {
         private val authority: Authority,
         private val client: FTPClient
     ) : DelegateInputStream(inputStream) {
+        private val closed = AtomicBoolean(false)
+
         @Throws(IOException::class)
         override fun close() {
+            if (!closed.compareAndSet(false, true)) {
+                return
+            }
+            var broken = false
             try {
                 super.close()
-                if (!client.completePendingCommand()) {
+                if (Thread.currentThread().isInterrupted) {
+                    broken = true
+                } else if (!client.completePendingCommand()) {
                     // We may close the input stream before the file is fully read (may happen when
                     // decoding images) and it will result in an error reported here, but that's
                     // totally fine.
                     client.createNegativeReplyCodeException().printStackTrace()
                 }
+            } catch (e: IOException) {
+                broken = true
+                throw e
             } finally {
-                releaseClient(authority, client)
+                if (broken) {
+                    closeClientAsync(client)
+                } else {
+                    releaseClient(authority, client)
+                }
             }
         }
     }
@@ -350,17 +539,56 @@ object Client {
     private class CompletePendingCommandOutputStream(
         outputStream: OutputStream,
         private val authority: Authority,
-        private val client: FTPClient
-    ) : DelegateOutputStream(outputStream) {
+        private val client: FTPClient,
+        private val path: Path
+    ) : DelegateOutputStream(outputStream), AbortableOutputStream {
+        private val aborted = AtomicBoolean(false)
+        private val closed = AtomicBoolean(false)
+
+        override fun abort() {
+            if (aborted.compareAndSet(false, true)) {
+                if (closed.compareAndSet(false, true)) {
+                    try {
+                        super.close()
+                    } catch (_: IOException) {
+                    }
+                    directoryFilesCache -= path
+                    closeClientAsync(client)
+                }
+            }
+        }
+
         @Throws(IOException::class)
         override fun close() {
+            if (!closed.compareAndSet(false, true)) {
+                return
+            }
+            directoryFilesCache -= path
+            if (aborted.get()) {
+                try {
+                    super.close()
+                } catch (_: IOException) {
+                }
+                closeClientAsync(client)
+                return
+            }
+            var broken = false
             try {
                 super.close()
                 if (!client.completePendingCommand()) {
                     client.throwNegativeReplyCodeException()
                 }
+            } catch (e: NegativeReplyCodeException) {
+                throw e
+            } catch (e: IOException) {
+                broken = true
+                throw e
             } finally {
-                releaseClient(authority, client)
+                if (broken) {
+                    closeClientAsync(client)
+                } else {
+                    releaseClient(authority, client)
+                }
             }
         }
     }

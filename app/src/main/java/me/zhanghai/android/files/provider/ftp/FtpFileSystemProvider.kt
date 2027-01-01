@@ -33,6 +33,7 @@ import me.zhanghai.android.files.provider.common.DelegateSchemeFileSystemProvide
 import me.zhanghai.android.files.provider.common.PathListDirectoryStream
 import me.zhanghai.android.files.provider.common.PathObservable
 import me.zhanghai.android.files.provider.common.PathObservableProvider
+import me.zhanghai.android.files.provider.common.RemoteTransferProvider
 import me.zhanghai.android.files.provider.common.Searchable
 import me.zhanghai.android.files.provider.common.WalkFileTreeSearchable
 import me.zhanghai.android.files.provider.common.WatchServicePathObservable
@@ -52,7 +53,8 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
 
-object FtpFileSystemProvider : FileSystemProvider(), PathObservableProvider, Searchable {
+object FtpFileSystemProvider :
+    FileSystemProvider(), PathObservableProvider, Searchable, RemoteTransferProvider {
     private val HIDDEN_FILE_NAME_PREFIX = ".".toByteString()
 
     private val fileSystems = mutableMapOf<Authority, FtpFileSystem>()
@@ -190,6 +192,43 @@ object FtpFileSystemProvider : FileSystemProvider(), PathObservableProvider, Sea
         }
         try {
             return Client.storeFile(file)
+        } catch (e: IOException) {
+            throw e.toFileSystemExceptionForFtp(file.toString())
+        }
+    }
+
+    override fun supportsAtomicPartUpload(): Boolean = true
+
+    override fun supportsResumeUpload(): Boolean = true
+
+    @Throws(IOException::class)
+    override fun newUploadOutputStream(
+        file: Path,
+        size: Long,
+        appendOffset: Long,
+        vararg options: OpenOption
+    ): OutputStream {
+        file as? FtpPath ?: throw ProviderMismatchException(file.toString())
+        if (appendOffset <= 0L) {
+            return newOutputStream(file, *options)
+        }
+        val optionsSet = mutableSetOf(*options)
+        optionsSet += StandardOpenOption.WRITE
+        val openOptions = optionsSet.toOpenOptions()
+        openOptions.checkForFtp()
+        val fileFile = try {
+            Client.listFileOrNull(file, true)
+        } catch (e: IOException) {
+            throw e.toFileSystemExceptionForFtp(file.toString())
+        }
+        if (openOptions.createNew && fileFile != null) {
+            throw FileAlreadyExistsException(file.toString())
+        }
+        if (fileFile == null) {
+            throw NoSuchFileException(file.toString())
+        }
+        try {
+            return Client.storeFile(file, appendOffset)
         } catch (e: IOException) {
             throw e.toFileSystemExceptionForFtp(file.toString())
         }
