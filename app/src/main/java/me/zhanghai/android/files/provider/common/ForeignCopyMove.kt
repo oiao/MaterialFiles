@@ -44,6 +44,7 @@ internal object ForeignCopyMove {
         ConcurrentHashMap<ResumableTransferKey, ResumableTransferState>()
 
     fun discardResumable(source: Path, target: Path) {
+        (target.provider as? RemoteTransferProvider)?.discardResumable(source, target)
         val key = ResumableTransferKey(source.toUri().toString(), target.toUri().toString())
         val state = resumableTransfers.remove(key) ?: return
         try {

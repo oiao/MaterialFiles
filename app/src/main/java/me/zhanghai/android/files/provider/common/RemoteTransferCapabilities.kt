@@ -34,4 +34,6 @@ interface RemoteTransferProvider {
         size: Long,
         copyOptions: CopyOptions
     ): Boolean = false
+
+    fun discardResumable(source: Path, target: Path) {}
 }

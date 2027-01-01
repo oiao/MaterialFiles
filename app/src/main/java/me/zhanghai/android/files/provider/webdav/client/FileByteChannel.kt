@@ -8,6 +8,7 @@ package me.zhanghai.android.files.provider.webdav.client
 import at.bitfire.dav4jvm.DavResource
 import at.bitfire.dav4jvm.exception.HttpException
 import at.bitfire.dav4jvm.property.webdav.GetContentLength
+import me.zhanghai.android.files.provider.common.AbortableOutputStream
 import me.zhanghai.android.files.provider.common.AbstractFileByteChannel
 import me.zhanghai.android.files.provider.common.EMPTY
 import me.zhanghai.android.files.provider.common.readFully
@@ -19,7 +20,7 @@ import java.nio.ByteBuffer
 // https://blog.sphere.chronosempire.org.uk/2012/11/21/webdav-and-the-http-patch-nightmare
 class FileByteChannel(
     private val resource: DavResource,
-    private val patchSupport: PatchSupport,
+    private var patchSupport: PatchSupport?,
     isAppend: Boolean
 ) : AbstractFileByteChannel(isAppend) {
     private var nextSequentialWritePosition = 0L
@@ -46,7 +47,12 @@ class FileByteChannel(
 
     @Throws(IOException::class)
     override fun onWrite(position: Long, source: ByteBuffer) {
-        when (patchSupport) {
+        if (!source.hasRemaining()) {
+            return
+        }
+        val resolvedPatchSupport = patchSupport
+            ?: resource.getPatchSupport().also { patchSupport = it }
+        when (resolvedPatchSupport) {
             PatchSupport.APACHE ->
                 resource.putRangeCompat(source, position) {}
             PatchSupport.SABRE ->
@@ -58,12 +64,22 @@ class FileByteChannel(
                 val outputStream = sequentialWriteOutputStream
                     ?: resource.putCompat().also { sequentialWriteOutputStream = it }
                 val remaining = source.remaining()
-                // I don't think we are using native or read-only ByteBuffer, so just call array()
-                // here.
-                outputStream.write(
-                    source.array(), source.arrayOffset() + source.position(), remaining
-                )
-                nextSequentialWritePosition += remaining
+                try {
+                    if (source.hasArray()) {
+                        outputStream.write(
+                            source.array(), source.arrayOffset() + source.position(), remaining
+                        )
+                        source.position(source.limit())
+                    } else {
+                        val bytes = ByteArray(remaining)
+                        source.get(bytes)
+                        outputStream.write(bytes)
+                    }
+                    nextSequentialWritePosition += remaining
+                } catch (t: Throwable) {
+                    (outputStream as? AbortableOutputStream)?.abort()
+                    throw t
+                }
             }
         }
     }
@@ -87,7 +103,9 @@ class FileByteChannel(
 
     @Throws(IOException::class)
     override fun onClose() {
-        sequentialWriteOutputStream?.close()
+        val outputStream = sequentialWriteOutputStream ?: return
+        sequentialWriteOutputStream = null
+        outputStream.close()
     }
 
     companion object {

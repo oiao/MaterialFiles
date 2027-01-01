@@ -160,9 +160,13 @@ private class NotifyEntryModifiedForceableSeekableByteChannel(
 }
 
 class NotifyEntryModifiedOutputStream(
-    outputStream: OutputStream,
+    private val outputStream: OutputStream,
     private val path: Path
-) : DelegateOutputStream(outputStream) {
+) : DelegateOutputStream(outputStream), AbortableOutputStream {
+    override fun abort() {
+        (outputStream as? AbortableOutputStream)?.abort()
+    }
+
     override fun write(b: Int) {
         super.write(b)
 
