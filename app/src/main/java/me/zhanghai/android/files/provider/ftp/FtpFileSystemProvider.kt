@@ -290,7 +290,9 @@ object FtpFileSystemProvider :
             throw UnsupportedOperationException(attributes.contentToString())
         }
         try {
-            return Client.openByteChannel(file, openOptions.append)
+            return Client.openByteChannel(
+                file, openOptions.append, openOptions.write || openOptions.append
+            )
         } catch (e: IOException) {
             throw e.toFileSystemExceptionForFtp(file.toString())
         }

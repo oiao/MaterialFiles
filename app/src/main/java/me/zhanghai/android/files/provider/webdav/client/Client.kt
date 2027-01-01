@@ -253,13 +253,20 @@ object Client {
     }
 
     @Throws(DavException::class)
-    fun openByteChannel(path: Path, isAppend: Boolean): SeekableByteChannel {
+    fun openByteChannel(
+        path: Path,
+        isAppend: Boolean,
+        isWritable: Boolean
+    ): SeekableByteChannel {
         try {
             val client = getClient(path.authority)
             val resource = DavResource(client, path.url)
-            return NotifyEntryModifiedSeekableByteChannel(
-                FileByteChannel(resource, null, isAppend), path as Java8Path
-            )
+            val channel = FileByteChannel(resource, null, isAppend)
+            return if (isWritable) {
+                NotifyEntryModifiedSeekableByteChannel(channel, path as Java8Path)
+            } else {
+                channel
+            }
         } catch (e: IOException) {
             throw e.toDavException()
         }

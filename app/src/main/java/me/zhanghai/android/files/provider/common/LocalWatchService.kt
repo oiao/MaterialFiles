@@ -13,6 +13,7 @@ import me.zhanghai.android.files.provider.FileSystemProviders
 import java.io.IOException
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 class LocalWatchService : AbstractWatchService<LocalWatchKey>() {
     private val keys = mutableMapOf<Path, LocalWatchKey>()
@@ -105,57 +106,78 @@ class LocalWatchService : AbstractWatchService<LocalWatchKey>() {
 
 fun NotifyEntryModifiedSeekableByteChannel(
     channel: SeekableByteChannel,
-    path: Path
-) : SeekableByteChannel =
+    path: Path,
+    isModifiedInitially: Boolean = false
+): SeekableByteChannel =
     if (channel is ForceableChannel) {
-        NotifyEntryModifiedForceableSeekableByteChannel(channel, path)
+        NotifyEntryModifiedForceableSeekableByteChannel(channel, path, isModifiedInitially)
     } else {
-        NotifyEntryModifiedNonForceableSeekableByteChannel(channel, path)
+        NotifyEntryModifiedNonForceableSeekableByteChannel(channel, path, isModifiedInitially)
     }
 
 private class NotifyEntryModifiedNonForceableSeekableByteChannel(
     channel: SeekableByteChannel,
-    private val path: Path
+    private val path: Path,
+    isModifiedInitially: Boolean
 ) : DelegateNonForceableSeekableByteChannel(channel) {
-    override fun write(src: ByteBuffer): Int {
-        return super.write(src).also {
-            LocalWatchService.onEntryModified(path)
-        }
-    }
+    @Volatile
+    private var isModified = isModifiedInitially
 
-    override fun truncate(size: Long): SeekableByteChannel {
-        return super.truncate(size).also {
+    private val isClosed = AtomicBoolean(false)
+
+    override fun write(src: ByteBuffer): Int =
+        super.write(src).also {
+            if (it > 0) {
+                isModified = true
+                LocalWatchService.onEntryModified(path)
+            }
+        }
+
+    override fun truncate(size: Long): SeekableByteChannel =
+        super.truncate(size).also {
+            isModified = true
             LocalWatchService.onEntryModified(path)
         }
-    }
 
     override fun close() {
         super.close()
 
-        LocalWatchService.onEntryModified(path)
+        if (isClosed.compareAndSet(false, true) && isModified) {
+            LocalWatchService.onEntryModified(path)
+        }
     }
 }
 
 private class NotifyEntryModifiedForceableSeekableByteChannel(
     channel: SeekableByteChannel,
-    private val path: Path
+    private val path: Path,
+    isModifiedInitially: Boolean
 ) : DelegateForceableSeekableByteChannel(channel) {
-    override fun write(src: ByteBuffer): Int {
-        return super.write(src).also {
-            LocalWatchService.onEntryModified(path)
-        }
-    }
+    @Volatile
+    private var isModified = isModifiedInitially
 
-    override fun truncate(size: Long): SeekableByteChannel {
-        return super.truncate(size).also {
+    private val isClosed = AtomicBoolean(false)
+
+    override fun write(src: ByteBuffer): Int =
+        super.write(src).also {
+            if (it > 0) {
+                isModified = true
+                LocalWatchService.onEntryModified(path)
+            }
+        }
+
+    override fun truncate(size: Long): SeekableByteChannel =
+        super.truncate(size).also {
+            isModified = true
             LocalWatchService.onEntryModified(path)
         }
-    }
 
     override fun close() {
         super.close()
 
-        LocalWatchService.onEntryModified(path)
+        if (isClosed.compareAndSet(false, true) && isModified) {
+            LocalWatchService.onEntryModified(path)
+        }
     }
 }
 
@@ -163,37 +185,21 @@ class NotifyEntryModifiedOutputStream(
     private val outputStream: OutputStream,
     private val path: Path
 ) : DelegateOutputStream(outputStream), AbortableOutputStream {
+    @Volatile
+    private var isAborted = false
+
+    private val isClosed = AtomicBoolean(false)
+
     override fun abort() {
+        isAborted = true
         (outputStream as? AbortableOutputStream)?.abort()
-    }
-
-    override fun write(b: Int) {
-        super.write(b)
-
-        LocalWatchService.onEntryModified(path)
-    }
-
-    override fun write(b: ByteArray) {
-        super.write(b)
-
-        LocalWatchService.onEntryModified(path)
-    }
-
-    override fun write(b: ByteArray, off: Int, len: Int) {
-        super.write(b, off, len)
-
-        LocalWatchService.onEntryModified(path)
-    }
-
-    override fun flush() {
-        super.flush()
-
-        LocalWatchService.onEntryModified(path)
     }
 
     override fun close() {
         super.close()
 
-        LocalWatchService.onEntryModified(path)
+        if (isClosed.compareAndSet(false, true) && !isAborted) {
+            LocalWatchService.onEntryModified(path)
+        }
     }
 }

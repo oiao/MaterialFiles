@@ -171,15 +171,26 @@ object Client {
             evictSessionIfDead(path.authority, session, e)
             throw ClientException(e)
         }
-        return NotifyEntryModifiedSeekableByteChannel(
-            FileByteChannel(
-                file,
-                flags.contains(OpenMode.APPEND),
-                session.limits.maxReadLength,
-                session.limits.maxWriteLength
-            ),
-            path as Java8Path
+        val channel = FileByteChannel(
+            file,
+            flags.contains(OpenMode.APPEND),
+            session.limits.maxReadLength,
+            session.limits.maxWriteLength
         )
+        val isWritable = flags.contains(OpenMode.WRITE)
+            || flags.contains(OpenMode.APPEND)
+            || flags.contains(OpenMode.CREAT)
+            || flags.contains(OpenMode.TRUNC)
+        return if (isWritable) {
+            NotifyEntryModifiedSeekableByteChannel(
+                channel,
+                path as Java8Path,
+                isModifiedInitially = flags.contains(OpenMode.CREAT)
+                    || flags.contains(OpenMode.TRUNC)
+            )
+        } else {
+            channel
+        }
     }
 
     @Throws(ClientException::class)

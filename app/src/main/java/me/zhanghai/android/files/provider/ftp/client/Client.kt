@@ -412,7 +412,11 @@ object Client {
     }
 
     @Throws(IOException::class)
-    fun openByteChannel(path: Path, isAppend: Boolean): SeekableByteChannel {
+    fun openByteChannel(
+        path: Path,
+        isAppend: Boolean,
+        isWritable: Boolean
+    ): SeekableByteChannel {
         val authority = path.authority
         val client = acquireClient(authority)
         val hasRest = try {
@@ -425,21 +429,24 @@ object Client {
             releaseClient(authority, client)
             throw IOException("Missing feature ${FTPCmd.REST.command}")
         }
-        return NotifyEntryModifiedSeekableByteChannel(
-            FileByteChannel(
-                client = client,
-                releaseClient = { ftpClient, broken ->
-                    if (broken) {
-                        closeClientAsync(ftpClient)
-                    } else {
-                        releaseClient(authority, ftpClient)
-                    }
-                },
-                invalidateCache = { directoryFilesCache -= path },
-                path = path.remotePath,
-                isAppend = isAppend
-            ), path as Java8Path
+        val channel = FileByteChannel(
+            client = client,
+            releaseClient = { ftpClient, broken ->
+                if (broken) {
+                    closeClientAsync(ftpClient)
+                } else {
+                    releaseClient(authority, ftpClient)
+                }
+            },
+            invalidateCache = { directoryFilesCache -= path },
+            path = path.remotePath,
+            isAppend = isAppend
         )
+        return if (isWritable) {
+            NotifyEntryModifiedSeekableByteChannel(channel, path as Java8Path)
+        } else {
+            channel
+        }
     }
 
     @Throws(IOException::class)
