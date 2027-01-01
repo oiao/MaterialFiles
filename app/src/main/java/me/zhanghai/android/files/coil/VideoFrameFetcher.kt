@@ -34,6 +34,21 @@ class VideoFrameFetcher(
     override suspend fun fetch(): FetchResult =
         MediaMetadataRetriever().use { retriever ->
             retriever.setDataSource()
+            decodeVideoFrame(retriever, options)
+        }
+
+    abstract class Factory<T : Any> : Fetcher.Factory<T> {
+        override fun create(data: T, options: Options, imageLoader: ImageLoader): Fetcher =
+            VideoFrameFetcher(options) { setDataSource(data) }
+
+        protected abstract fun MediaMetadataRetriever.setDataSource(data: T)
+    }
+
+    companion object {
+        fun decodeVideoFrame(
+            retriever: MediaMetadataRetriever,
+            options: Options
+        ): DrawableResult {
             val rotation =
                 retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
                     ?.toIntOrNull() ?: 0
@@ -134,17 +149,11 @@ class VideoFrameFetcher(
                     outBitmap.recycle()
                 }
             }
-            DrawableResult(
+            return DrawableResult(
                 drawable = bitmap.toDrawable(options.context.resources),
                 isSampled = scale < 1.0,
                 dataSource = DataSource.DISK
             )
         }
-
-    abstract class Factory<T : Any> : Fetcher.Factory<T> {
-        override fun create(data: T, options: Options, imageLoader: ImageLoader): Fetcher =
-            VideoFrameFetcher(options) { setDataSource(data) }
-
-        protected abstract fun MediaMetadataRetriever.setDataSource(data: T)
     }
 }

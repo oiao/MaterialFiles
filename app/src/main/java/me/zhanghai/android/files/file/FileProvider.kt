@@ -49,6 +49,7 @@ import me.zhanghai.android.files.provider.document.documentUri
 import me.zhanghai.android.files.provider.document.isDocumentPath
 import me.zhanghai.android.files.provider.linux.isLinuxPath
 import me.zhanghai.android.files.provider.linux.syscall.SyscallException
+import me.zhanghai.android.files.util.closeSafe
 import me.zhanghai.android.files.util.hasBits
 import me.zhanghai.android.files.util.withoutPenaltyDeathOnNetwork
 import java.io.FileNotFoundException
@@ -57,20 +58,33 @@ import java.io.InterruptedIOException
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedByInterruptException
+import java.util.concurrent.atomic.AtomicInteger
 
 class FileProvider : ContentProvider() {
-    private lateinit var callbackThread: HandlerThread
-    private lateinit var callbackHandler: Handler
+    private lateinit var callbackThreads: Array<HandlerThread>
+    private lateinit var callbackHandlers: Array<Handler>
+    private val nextCallbackHandlerIndex = AtomicInteger()
 
     override fun onCreate(): Boolean {
-        callbackThread = HandlerThread("FileProvider.CallbackThread")
-        callbackThread.start()
-        callbackHandler = Handler(callbackThread.looper)
+        callbackThreads = Array(CALLBACK_THREAD_COUNT) { index ->
+            HandlerThread("FileProvider.CallbackThread-$index").apply { start() }
+        }
+        callbackHandlers = Array(CALLBACK_THREAD_COUNT) { index ->
+            Handler(callbackThreads[index].looper)
+        }
         return true
     }
 
     override fun shutdown() {
-        callbackThread.quitSafely()
+        for (thread in callbackThreads) {
+            thread.quitSafely()
+        }
+    }
+
+    private fun acquireCallbackHandler(): Handler {
+        val index = (nextCallbackHandlerIndex.getAndIncrement() and Int.MAX_VALUE) %
+            callbackHandlers.size
+        return callbackHandlers[index]
     }
 
     override fun attachInfo(context: Context, info: ProviderInfo) {
@@ -204,10 +218,14 @@ class FileProvider : ContentProvider() {
         }
         return try {
             storageManager.openProxyFileDescriptorCompat(
-                modeBits, ChannelCallback(channel), callbackHandler
+                modeBits, ChannelCallback(channel), acquireCallbackHandler()
             )
         } catch (e: IOException) {
+            channel.closeSafe()
             throw e.toFileNotFoundException()
+        } catch (t: Throwable) {
+            channel.closeSafe()
+            throw t
         }
     }
 
@@ -366,6 +384,8 @@ class FileProvider : ContentProvider() {
     }
 
     companion object {
+        private const val CALLBACK_THREAD_COUNT = 4
+
         private val DEFAULT_PROJECTION = arrayOf(
             OpenableColumns.DISPLAY_NAME,
             OpenableColumns.SIZE,

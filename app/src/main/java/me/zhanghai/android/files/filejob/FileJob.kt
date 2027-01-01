@@ -8,10 +8,10 @@ package me.zhanghai.android.files.filejob
 import me.zhanghai.android.files.util.showToast
 import java.io.IOException
 import java.io.InterruptedIOException
-import java.util.Random
+import java.util.concurrent.atomic.AtomicInteger
 
 abstract class FileJob {
-    val id = Random().nextInt()
+    val id = nextId()
 
     internal lateinit var service: FileJobService
         private set
@@ -34,4 +34,18 @@ abstract class FileJob {
 
     @Throws(IOException::class)
     protected abstract fun run()
+
+    companion object {
+        private val idCounter = AtomicInteger(1)
+
+        private fun nextId(): Int {
+            while (true) {
+                val id = idCounter.getAndIncrement()
+                if (id > 0) {
+                    return id
+                }
+                idCounter.compareAndSet(id + 1, 1)
+            }
+        }
+    }
 }

@@ -8,9 +8,16 @@ package me.zhanghai.android.files.filejob
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.annotation.MainThread
+import androidx.core.content.ContextCompat
 import java8.nio.file.Path
+import me.zhanghai.android.files.R
+import me.zhanghai.android.files.compat.removeFirstCompat
 import me.zhanghai.android.files.file.MimeType
 import me.zhanghai.android.files.provider.common.PosixFileModeBit
 import me.zhanghai.android.files.provider.common.PosixGroup
@@ -18,9 +25,12 @@ import me.zhanghai.android.files.provider.common.PosixUser
 import me.zhanghai.android.files.util.ForegroundNotificationManager
 import me.zhanghai.android.files.util.WakeWifiLock
 import me.zhanghai.android.files.util.removeFirst
-import java.util.concurrent.Executors
 import java.util.concurrent.Future
-import me.zhanghai.android.files.compat.removeFirstCompat
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class FileJobService : Service() {
     private lateinit var wakeWifiLock: WakeWifiLock
@@ -28,7 +38,23 @@ class FileJobService : Service() {
     internal lateinit var notificationManager: ForegroundNotificationManager
         private set
 
-    private val executorService = Executors.newCachedThreadPool()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private val executorService = ThreadPoolExecutor(
+        MAX_CONCURRENT_JOBS,
+        MAX_CONCURRENT_JOBS,
+        60L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(),
+        object : ThreadFactory {
+            private val threadId = AtomicInteger()
+
+            override fun newThread(r: Runnable): Thread =
+                Thread(r, "FileJob-${threadId.getAndIncrement()}")
+        }
+    ).apply {
+        allowCoreThreadTimeOut(true)
+    }
 
     private val runningJobs = mutableMapOf<FileJob, Future<*>>()
 
@@ -36,17 +62,47 @@ class FileJobService : Service() {
         super.onCreate()
 
         wakeWifiLock = WakeWifiLock(FileJobService::class.java.simpleName)
-        notificationManager = ForegroundNotificationManager(this)
+        val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        } else {
+            0
+        }
+        notificationManager = ForegroundNotificationManager(this, serviceType)
         instance = this
 
+        ensureForegroundPlaceholder()
         while (pendingJobs.isNotEmpty()) {
             startJob(pendingJobs.removeFirstCompat())
         }
+        stopIfIdle()
     }
 
     override fun onBind(intent: Intent): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        ensureForegroundPlaceholder()
+        stopIfIdle()
+        return START_NOT_STICKY
+    }
+
+    private fun ensureForegroundPlaceholder() {
+        if (!notificationManager.isForeground) {
+            val notification = fileJobNotificationTemplate.createBuilder(this)
+                .setContentTitle(getString(R.string.file_job_notification_channel_name))
+                .setProgress(0, 0, true)
+                .build()
+            notificationManager.notifyPlaceholder(FOREGROUND_PLACEHOLDER_NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun stopIfIdle() {
+        mainHandler.post {
+            if (instance === this && jobCount == 0 && pendingJobs.isEmpty()) {
+                notificationManager.cancel(FOREGROUND_PLACEHOLDER_NOTIFICATION_ID)
+                stopSelf()
+            }
+        }
+    }
 
     private val jobCount: Int
         get() = synchronized(runningJobs) { runningJobs.size }
@@ -55,10 +111,17 @@ class FileJobService : Service() {
         // Synchronize on runningJobs to prevent a job from removing itself before being added.
         synchronized(runningJobs) {
             val future = executorService.submit {
-                job.runOn(this)
-                synchronized(runningJobs) {
-                    runningJobs.remove(job)
-                    updateWakeWifiLockLocked()
+                try {
+                    job.runOn(this)
+                } finally {
+                    val isIdle = synchronized(runningJobs) {
+                        runningJobs.remove(job)
+                        updateWakeWifiLockLocked()
+                        runningJobs.isEmpty()
+                    }
+                    if (isIdle) {
+                        stopIfIdle()
+                    }
                 }
             }
             runningJobs[job] = future
@@ -67,16 +130,22 @@ class FileJobService : Service() {
     }
 
     private fun cancelJob(id: Int) {
-        synchronized(runningJobs) {
+        val isIdle = synchronized(runningJobs) {
             runningJobs.removeFirst { it.key.id == id }?.value?.cancel(true)
             updateWakeWifiLockLocked()
+            runningJobs.isEmpty()
+        }
+        if (isIdle) {
+            stopIfIdle()
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
 
-        instance = null
+        if (instance === this) {
+            instance = null
+        }
 
         synchronized(runningJobs) {
             while (runningJobs.isNotEmpty()) {
@@ -84,6 +153,8 @@ class FileJobService : Service() {
             }
             updateWakeWifiLockLocked()
         }
+        notificationManager.cancel(FOREGROUND_PLACEHOLDER_NOTIFICATION_ID)
+        executorService.shutdownNow()
     }
 
     // Synchronize on runningJobs to avoid the potential race condition that the lock is
@@ -93,6 +164,9 @@ class FileJobService : Service() {
     }
 
     companion object {
+        private const val MAX_CONCURRENT_JOBS = 4
+        private const val FOREGROUND_PLACEHOLDER_NOTIFICATION_ID = -1
+
         private var instance: FileJobService? = null
 
         private val pendingJobs = mutableListOf<FileJob>()
@@ -108,7 +182,9 @@ class FileJobService : Service() {
                 instance.startJob(job)
             } else {
                 pendingJobs.add(job)
-                context.startService(Intent(context, FileJobService::class.java))
+                ContextCompat.startForegroundService(
+                    context, Intent(context, FileJobService::class.java)
+                )
             }
         }
 

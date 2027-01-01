@@ -61,7 +61,11 @@ class StringSettingLiveData(
         defaultValue: String
     ): String {
         val value = sharedPreferences.getString(key, defaultValue)!!
-        return if (encrypted) value.decryptForPreferenceStorageIfNeeded() else value
+        return if (encrypted) {
+            value.decryptForPreferenceStorageIfNeeded() ?: defaultValue
+        } else {
+            value
+        }
     }
 
     override fun putValue(sharedPreferences: SharedPreferences, key: String, value: String) {
@@ -318,8 +322,8 @@ class ParcelValueSettingLiveData<T>(
         sharedPreferences.edit { putString(key, value?.toParcelBase64()?.value) }
     }
 
-    private fun Base64.toParcelValue(): T {
-        val bytes = toByteArray().decryptForPreferenceStorageIfNeeded()
+    private fun Base64.toParcelValue(): T? {
+        val bytes = toByteArray().decryptForPreferenceStorageIfNeeded() ?: return null
         return Parcel.obtain().use { parcel ->
             parcel.unmarshall(bytes, 0, bytes.size)
             parcel.setDataPosition(0)

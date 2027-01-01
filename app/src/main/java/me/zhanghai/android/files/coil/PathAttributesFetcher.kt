@@ -21,6 +21,8 @@ import coil.request.Options
 import coil.size.Dimension
 import java8.nio.file.Path
 import java8.nio.file.attribute.BasicFileAttributes
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import me.zhanghai.android.files.R
 import me.zhanghai.android.files.compat.use
 import me.zhanghai.android.files.file.MimeType
@@ -105,6 +107,17 @@ class PathAttributesFetcher(
             }
         }
         val mimeType = AndroidFileTypeDetector.getMimeType(data.first, data.second).asMimeType()
+        val fetchBlock: suspend () -> FetchResult? = {
+            fetchWithMimeType(path, mimeType)
+        }
+        return if (path.isRemotePath && isThumbnail) {
+            remoteThumbnailSemaphore.withPermit { fetchBlock() }
+        } else {
+            fetchBlock()
+        }
+    }
+
+    private suspend fun fetchWithMimeType(path: Path, mimeType: MimeType): FetchResult? {
         when {
             mimeType.isApk && path.isGetPackageArchiveInfoCompatible -> {
                 try {
@@ -121,28 +134,23 @@ class PathAttributesFetcher(
                 )
             }
             mimeType.isMedia && path.isMediaMetadataRetrieverCompatible -> {
-                val embeddedPicture = try {
+                try {
                     MediaMetadataRetriever().use { retriever ->
                         retriever.setDataSource(path)
-                        retriever.embeddedPicture
+                        val embeddedPicture = retriever.embeddedPicture
+                        if (embeddedPicture != null) {
+                            return SourceResult(
+                                ImageSource(
+                                    embeddedPicture.inputStream().source().buffer(), options.context
+                                ), null, path.dataSource
+                            )
+                        }
+                        if (mimeType.isVideo) {
+                            return VideoFrameFetcher.decodeVideoFrame(retriever, options)
+                        }
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
-                    null
-                }
-                if (embeddedPicture != null) {
-                    return SourceResult(
-                        ImageSource(
-                            embeddedPicture.inputStream().source().buffer(), options.context
-                        ), null, path.dataSource
-                    )
-                }
-                if (mimeType.isVideo) {
-                    try {
-                        return videoFrameFetcherFactory.create(path, options, imageLoader).fetch()
-                    } catch (e: Exception) {
-                        e.printStackTrace()
-                    }
                 }
             }
             mimeType.isPdf && (path.isLinuxPath || path.isDocumentPath) -> {
@@ -154,6 +162,10 @@ class PathAttributesFetcher(
             }
         }
         return null
+    }
+
+    companion object {
+        private val remoteThumbnailSemaphore = Semaphore(2)
     }
 
     class Factory(private val context: Context) : Fetcher.Factory<Pair<Path, BasicFileAttributes>> {

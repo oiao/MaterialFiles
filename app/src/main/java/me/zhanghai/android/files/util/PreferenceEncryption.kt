@@ -25,6 +25,7 @@ private const val ENCRYPTED_STRING_PREFIX = "__mf_enc_v1__:"
 private val ENCRYPTED_BYTES_MAGIC = byteArrayOf(
     0x4D.toByte(), 0x46.toByte(), 0x45.toByte(), 0x31.toByte()
 ) // M F E 1
+private val keyLock = Any()
 
 fun ByteArray.encryptForPreferenceStorage(): ByteArray {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
@@ -43,22 +44,25 @@ fun ByteArray.encryptForPreferenceStorage(): ByteArray {
             put(iv)
             put(cipherText)
         }.array()
-    } catch (e: GeneralSecurityException) {
+    } catch (e: Exception) {
         e.printStackTrace()
         this
     }
 }
 
-fun ByteArray.decryptForPreferenceStorageIfNeeded(): ByteArray {
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || !startsWithEncryptedMagic()) {
+fun ByteArray.decryptForPreferenceStorageIfNeeded(): ByteArray? {
+    if (!startsWithEncryptedMagic()) {
         return this
+    }
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+        return null
     }
     return try {
         val buffer = ByteBuffer.wrap(this)
         val magic = ByteArray(ENCRYPTED_BYTES_MAGIC.size)
         buffer.get(magic)
         val ivSize = buffer.get().toInt() and 0xFF
-        check(ivSize > 0 && ivSize <= 32) { "Invalid IV length: $ivSize" }
+        check(ivSize in 1..32) { "Invalid IV length: $ivSize" }
         check(buffer.remaining() > ivSize) { "Invalid encrypted payload" }
         val iv = ByteArray(ivSize)
         buffer.get(iv)
@@ -73,14 +77,15 @@ fun ByteArray.decryptForPreferenceStorageIfNeeded(): ByteArray {
         cipher.doFinal(cipherText)
     } catch (e: Exception) {
         e.printStackTrace()
-        this
+        null
     }
 }
 
 fun String.encryptForPreferenceStorage(): String =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-        val encryptedBytes = toByteArray(StandardCharsets.UTF_8).encryptForPreferenceStorage()
-        if (encryptedBytes.contentEquals(toByteArray(StandardCharsets.UTF_8))) {
+        val plainBytes = toByteArray(StandardCharsets.UTF_8)
+        val encryptedBytes = plainBytes.encryptForPreferenceStorage()
+        if (encryptedBytes === plainBytes || encryptedBytes.contentEquals(plainBytes)) {
             this
         } else {
             ENCRYPTED_STRING_PREFIX + encryptedBytes.toBase64().value
@@ -89,18 +94,18 @@ fun String.encryptForPreferenceStorage(): String =
         this
     }
 
-fun String.decryptForPreferenceStorageIfNeeded(): String {
+fun String.decryptForPreferenceStorageIfNeeded(): String? {
     if (!startsWith(ENCRYPTED_STRING_PREFIX)) {
         return this
     }
     val encryptedBase64 = removePrefix(ENCRYPTED_STRING_PREFIX)
     return try {
-        encryptedBase64.asBase64().toByteArray()
-            .decryptForPreferenceStorageIfNeeded()
-            .toString(StandardCharsets.UTF_8)
+        val decrypted = encryptedBase64.asBase64().toByteArray()
+            .decryptForPreferenceStorageIfNeeded() ?: return null
+        decrypted.toString(StandardCharsets.UTF_8)
     } catch (e: Exception) {
         e.printStackTrace()
-        this
+        null
     }
 }
 
@@ -109,11 +114,11 @@ private fun ByteArray.startsWithEncryptedMagic(): Boolean =
         && ENCRYPTED_BYTES_MAGIC.indices.all { this[it] == ENCRYPTED_BYTES_MAGIC[it] }
 
 @Throws(GeneralSecurityException::class)
-private fun getOrCreateSecretKey(): SecretKey {
+private fun getOrCreateSecretKey(): SecretKey = synchronized(keyLock) {
     val keyStore = KeyStore.getInstance(ANDROID_KEY_STORE).apply { load(null) }
     val existingKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
     if (existingKey != null) {
-        return existingKey
+        return@synchronized existingKey
     }
     val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEY_STORE)
     val keySpec = KeyGenParameterSpec.Builder(
@@ -125,5 +130,5 @@ private fun getOrCreateSecretKey(): SecretKey {
         .setRandomizedEncryptionRequired(true)
         .build()
     keyGenerator.init(keySpec)
-    return keyGenerator.generateKey()
+    keyGenerator.generateKey()
 }

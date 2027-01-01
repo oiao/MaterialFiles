@@ -30,12 +30,17 @@ class RemoteInputStream : InputStream, Parcelable {
     @Throws(IOException::class)
     override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
         if (remoteInputStream != null) {
-            val remoteBuffer = ByteArray(length)
-            val size = remoteInputStream.call { exception -> read2(remoteBuffer, exception) }
-            if (size > 0) {
-                remoteBuffer.copyInto(buffer, offset, 0, size)
+            if (length == 0) {
+                0
+            } else {
+                val chunkLength = length.coerceAtMost(MAX_BINDER_BUFFER_SIZE)
+                val remoteBuffer = ByteArray(chunkLength)
+                val size = remoteInputStream.call { exception -> read2(remoteBuffer, exception) }
+                if (size > 0) {
+                    remoteBuffer.copyInto(buffer, offset, 0, size)
+                }
+                size
             }
-            size
         } else {
             localInputStream!!.read(buffer, offset, length)
         }
@@ -99,6 +104,8 @@ class RemoteInputStream : InputStream, Parcelable {
     }
 
     companion object {
+        internal const val MAX_BINDER_BUFFER_SIZE = 64 * 1024
+
         @JvmField
         val CREATOR = object : Parcelable.Creator<RemoteInputStream> {
             override fun createFromParcel(source: Parcel): RemoteInputStream =
