@@ -29,6 +29,11 @@ internal object DocumentCopyMove {
             copyOptions.progressListener?.invokeWithSize(targetUri)
             return targetUri
         }
+        try {
+            DocumentResolver.getDocumentUri(source)
+        } catch (e: ResolverException) {
+            throw e.toFileSystemException(source.toString())
+        }
         val targetExists = DocumentResolver.exists(target)
         if (targetExists) {
             if (!copyOptions.replaceExisting) {
@@ -60,6 +65,11 @@ internal object DocumentCopyMove {
             }
             copyOptions.progressListener?.invokeWithSize(targetUri)
             return targetUri
+        }
+        try {
+            DocumentResolver.getDocumentUri(source)
+        } catch (e: ResolverException) {
+            throw e.toFileSystemException(source.toString())
         }
         val targetExists = DocumentResolver.exists(target)
         if (targetExists) {
