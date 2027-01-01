@@ -88,7 +88,7 @@ class FileJobService : Service() {
     private fun ensureForegroundPlaceholder() {
         if (!notificationManager.isForeground) {
             val notification = fileJobNotificationTemplate.createBuilder(this)
-                .setContentTitle(getString(R.string.file_job_notification_channel_name))
+                .setContentTitle(getString(R.string.notification_channel_file_job_name))
                 .setProgress(0, 0, true)
                 .build()
             notificationManager.notifyPlaceholder(FOREGROUND_PLACEHOLDER_NOTIFICATION_ID, notification)

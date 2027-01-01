@@ -221,7 +221,7 @@ fun Path.newOutputStream(vararg options: OpenOption): OutputStream =
     InterruptedIOExceptionOutputStream(Files.newOutputStream(this, *options))
 
 private class InterruptedIOExceptionOutputStream(
-    outputStream: OutputStream
+    private val outputStream: OutputStream
 ) : DelegateOutputStream(outputStream), AbortableOutputStream {
     override fun abort() {
         (outputStream as? AbortableOutputStream)?.abort()
