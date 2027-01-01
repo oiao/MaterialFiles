@@ -6,15 +6,15 @@
 package me.zhanghai.android.files.provider.sftp
 
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.time.Instant
 import java8.nio.file.FileAlreadyExistsException
 import java8.nio.file.FileSystemException
 import java8.nio.file.NoSuchFileException
 import java8.nio.file.StandardCopyOption
+import me.zhanghai.android.files.provider.common.AbortableOutputStream
 import me.zhanghai.android.files.provider.common.CopyOptions
 import me.zhanghai.android.files.provider.common.copyTo
-import me.zhanghai.android.files.provider.common.newInputStream
-import me.zhanghai.android.files.provider.common.newOutputStream
 import me.zhanghai.android.files.provider.sftp.client.Client
 import me.zhanghai.android.files.provider.sftp.client.ClientException
 import me.zhanghai.android.files.util.enumSetOf
@@ -83,48 +83,77 @@ internal object SftpCopyMove {
                         }
                     }
                 }
-                val sourceInputStream = try {
-                    Client.openByteChannel(source, enumSetOf(OpenMode.READ), FileAttributes.EMPTY)
+                val targetFlags = enumSetOf(OpenMode.WRITE, OpenMode.TRUNC, OpenMode.CREAT)
+                if (!copyOptions.replaceExisting) {
+                    targetFlags += OpenMode.EXCL
+                }
+                val serverSideCopied = try {
+                    Client.tryCopyData(
+                        source, target, sourceSize, targetFlags, sourceModeAttributes,
+                        copyOptions.progressIntervalMillis, copyOptions.progressListener
+                    )
                 } catch (e: ClientException) {
-                    throw e.toFileSystemException(source.toString())
-                }.newInputStream()
-                try {
-                    val targetFlags = enumSetOf(OpenMode.WRITE, OpenMode.TRUNC, OpenMode.CREAT)
-                    if (!copyOptions.replaceExisting) {
-                        targetFlags += OpenMode.EXCL
-                    }
-                    val targetOutputStream = try {
-                        Client.openByteChannel(target, targetFlags, sourceModeAttributes)
-                    } catch (e: ClientException) {
-                        throw e.toFileSystemException(target.toString())
-                    }.newOutputStream()
-                    var successful = false
                     try {
-                        sourceInputStream.copyTo(
-                            targetOutputStream, copyOptions.progressIntervalMillis,
-                            copyOptions.progressListener
-                        )
-                        successful = true
-                    } finally {
+                        Client.remove(target)
+                    } catch (e2: ClientException) {
+                        e2.printStackTrace()
+                    }
+                    throw e.toFileSystemException(source.toString(), target.toString())
+                } catch (e: InterruptedIOException) {
+                    try {
+                        Client.remove(target)
+                    } catch (e2: ClientException) {
+                        e2.printStackTrace()
+                    }
+                    throw e
+                }
+                if (!serverSideCopied) {
+                    val sourceInputStream = try {
+                        Client.openPipelinedInputStream(source)
+                    } catch (e: ClientException) {
+                        throw e.toFileSystemException(source.toString())
+                    }
+                    try {
+                        val targetOutputStream = try {
+                            Client.openPipelinedOutputStream(
+                                target, targetFlags, sourceModeAttributes
+                            )
+                        } catch (e: ClientException) {
+                            throw e.toFileSystemException(target.toString())
+                        }
+                        var successful = false
                         try {
-                            targetOutputStream.close()
-                        } catch (e: IOException) {
-                            throw ClientException(e).toFileSystemException(target.toString())
+                            sourceInputStream.copyTo(
+                                targetOutputStream, copyOptions.progressIntervalMillis,
+                                copyOptions.progressListener
+                            )
+                            successful = true
                         } finally {
-                            if (!successful) {
-                                try {
-                                    Client.remove(target)
-                                } catch (e: ClientException) {
-                                    e.printStackTrace()
+                            try {
+                                if (!successful && targetOutputStream is AbortableOutputStream) {
+                                    targetOutputStream.abort()
+                                }
+                                targetOutputStream.close()
+                            } catch (e: IOException) {
+                                if (successful) {
+                                    throw ClientException(e).toFileSystemException(target.toString())
+                                }
+                            } finally {
+                                if (!successful) {
+                                    try {
+                                        Client.remove(target)
+                                    } catch (e: ClientException) {
+                                        e.printStackTrace()
+                                    }
                                 }
                             }
                         }
-                    }
-                } finally {
-                    try {
-                        sourceInputStream.close()
-                    } catch (e: IOException) {
-                        throw ClientException(e).toFileSystemException(source.toString())
+                    } finally {
+                        try {
+                            sourceInputStream.close()
+                        } catch (e: IOException) {
+                            throw ClientException(e).toFileSystemException(source.toString())
+                        }
                     }
                 }
             }
@@ -248,6 +277,17 @@ internal object SftpCopyMove {
             if (!copyOptions.replaceExisting) {
                 throw FileAlreadyExistsException(source.toString(), target.toString(), null)
             }
+            // Try atomic overwrite rename via posix-rename@openssh.com before falling back to
+            // non-atomic delete + rename.
+            try {
+                Client.rename(source, target, replaceExisting = true)
+                copyOptions.progressListener?.invoke(sourceSize)
+                return
+            } catch (e: ClientException) {
+                if (copyOptions.atomicMove) {
+                    throw e.toFileSystemException(source.toString(), target.toString())
+                }
+            }
             try {
                 Client.remove(target)
             } catch (e: ClientException) {
@@ -256,7 +296,7 @@ internal object SftpCopyMove {
         }
         var renameSuccessful = false
         try {
-            Client.rename(source, target)
+            Client.rename(source, target, replaceExisting = copyOptions.replaceExisting)
             renameSuccessful = true
         } catch (e: ClientException) {
             if (copyOptions.atomicMove) {
