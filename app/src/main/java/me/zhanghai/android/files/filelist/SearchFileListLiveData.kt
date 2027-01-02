@@ -18,6 +18,7 @@ import me.zhanghai.android.files.util.Stateful
 import me.zhanghai.android.files.util.Success
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicLong
 
@@ -54,7 +55,11 @@ class SearchFileListLiveData(
                         val fileItem = try {
                             childPath.loadFileItem()
                         } catch (e: InterruptedIOException) {
-                            throw e
+                            if (e !is SocketTimeoutException) {
+                                throw e
+                            }
+                            e.printStackTrace()
+                            continue
                         } catch (e: IOException) {
                             e.printStackTrace()
                             // TODO: Support file without information.
@@ -84,10 +89,11 @@ class SearchFileListLiveData(
                 }
             } catch (e: InterruptedException) {
                 // Cancelled; do not publish a stale failure.
-            } catch (e: InterruptedIOException) {
-                // Cancelled; do not publish a stale failure.
             } catch (e: Exception) {
-                if (!Thread.currentThread().isInterrupted && loadGeneration.get() == generation) {
+                if (e is InterruptedIOException && e !is SocketTimeoutException) {
+                    // Cancelled; do not publish a stale failure.
+                } else if (!Thread.currentThread().isInterrupted
+                    && loadGeneration.get() == generation) {
                     postValue(Failure(fileList.toList(), e))
                 }
             }

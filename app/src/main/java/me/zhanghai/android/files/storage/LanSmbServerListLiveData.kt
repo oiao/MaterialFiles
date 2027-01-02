@@ -27,6 +27,7 @@ import me.zhanghai.android.files.util.toLinkedSet
 import java.io.InterruptedIOException
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -83,10 +84,11 @@ class LanSmbServerListLiveData : CloseableLiveData<Stateful<List<LanSmbServer>>>
                 }
             } catch (e: InterruptedException) {
                 // Cancelled; do not publish a stale failure.
-            } catch (e: InterruptedIOException) {
-                // Cancelled; do not publish a stale failure.
             } catch (e: Exception) {
-                if (!Thread.currentThread().isInterrupted && loadGeneration.get() == generation) {
+                if (e is InterruptedIOException && e !is SocketTimeoutException) {
+                    // Cancelled; do not publish a stale failure.
+                } else if (!Thread.currentThread().isInterrupted
+                    && loadGeneration.get() == generation) {
                     postValue(Failure(displayedServers.toList().ifEmpty { initialServers }, e))
                 }
             }

@@ -73,6 +73,7 @@ import me.zhanghai.android.files.provider.common.newByteChannel
 import me.zhanghai.android.files.provider.common.newDirectoryStream
 import me.zhanghai.android.files.provider.common.newOutputStream
 import me.zhanghai.android.files.provider.common.readAttributes
+import me.zhanghai.android.files.provider.common.provider
 import me.zhanghai.android.files.provider.common.resolveForeign
 import me.zhanghai.android.files.provider.common.restoreSeLinuxContext
 import me.zhanghai.android.files.provider.common.setGroup
@@ -96,8 +97,12 @@ import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
+
+private fun IOException.isCancellation(): Boolean =
+    this is InterruptedIOException && this !is SocketTimeoutException
 
 fun FileJob.getString(@StringRes stringRes: Int): String {
     return service.getString(stringRes)
@@ -708,9 +713,10 @@ private fun FileJob.archive(
         }
         transferInfo.incrementTransferredFileCount()
         postArchiveNotification(transferInfo, file)
-    } catch (e: InterruptedIOException) {
-        throw e
     } catch (e: IOException) {
+        if (e.isCancellation()) {
+            throw e
+        }
         e.printStackTrace()
         val result = showErrorDialog(
             getString(R.string.file_job_archive_error_title_format, getFileName(file)),
@@ -777,23 +783,30 @@ class CopyFileJob(private val sources: List<Path>, private val targetDirectory: 
         transferInfo: TransferInfo,
         actionAllInfo: ActionAllInfo
     ) {
+        val targetStack = ArrayDeque<Path>()
         Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
             @Throws(IOException::class)
             override fun preVisitDirectory(
                 directory: Path,
                 attributes: BasicFileAttributes
             ): FileVisitResult {
-                val directoryInTarget = target.resolveForeign(source.relativize(directory))
-                val copied = copy(
+                val directoryInTarget = targetStack.lastOrNull()?.resolveForeign(directory.fileName)
+                    ?: target
+                val actualTarget = copy(
                     directory, directoryInTarget, isExtract, transferInfo, actionAllInfo
                 )
                 throwIfInterrupted()
-                return if (copied) FileVisitResult.CONTINUE else FileVisitResult.SKIP_SUBTREE
+                return if (actualTarget != null) {
+                    targetStack.addLast(actualTarget)
+                    FileVisitResult.CONTINUE
+                } else {
+                    FileVisitResult.SKIP_SUBTREE
+                }
             }
 
             @Throws(IOException::class)
             override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
-                val fileInTarget = target.resolveForeign(source.relativize(file))
+                val fileInTarget = targetStack.lastOrNull()?.resolveForeign(file.fileName) ?: target
                 copy(file, fileInTarget, isExtract, transferInfo, actionAllInfo)
                 throwIfInterrupted()
                 return FileVisitResult.CONTINUE
@@ -803,6 +816,18 @@ class CopyFileJob(private val sources: List<Path>, private val targetDirectory: 
             override fun visitFileFailed(file: Path, exception: IOException): FileVisitResult {
                 // TODO: Prompt retry, skip, skip-all or abort.
                 return super.visitFileFailed(file, exception)
+            }
+
+            @Throws(IOException::class)
+            override fun postVisitDirectory(
+                directory: Path,
+                exception: IOException?
+            ): FileVisitResult {
+                targetStack.removeLast()
+                if (exception != null) {
+                    throw exception
+                }
+                return FileVisitResult.CONTINUE
             }
         })
     }
@@ -896,7 +921,7 @@ private fun FileJob.copy(
     isExtract: Boolean,
     transferInfo: TransferInfo,
     actionAllInfo: ActionAllInfo
-): Boolean =
+): Path? =
     copyOrMove(
         source, target, if (isExtract) CopyMoveType.EXTRACT else CopyMoveType.COPY, true, false,
         transferInfo, actionAllInfo
@@ -920,9 +945,10 @@ private fun FileJob.create(path: Path, createDirectory: Boolean) {
             } else {
                 path.createFile()
             }
-        } catch (e: InterruptedIOException) {
-            throw e
         } catch (e: IOException) {
+            if (e.isCancellation()) {
+                throw e
+            }
             e.printStackTrace()
             if (e is UserActionRequiredException) {
                 val result = showUserAction(e)
@@ -973,10 +999,23 @@ class DeleteFileJob(private val paths: List<Path>) : FileJob() {
         transferInfo: TransferInfo,
         actionAllInfo: ActionAllInfo
     ) {
+        val incompleteDirStack = ArrayDeque<Boolean>()
         Files.walkFileTree(path, object : SimpleFileVisitor<Path>() {
             @Throws(IOException::class)
+            override fun preVisitDirectory(
+                directory: Path,
+                attributes: BasicFileAttributes
+            ): FileVisitResult {
+                incompleteDirStack.addLast(false)
+                return FileVisitResult.CONTINUE
+            }
+
+            @Throws(IOException::class)
             override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
-                delete(file, transferInfo, actionAllInfo)
+                val deleted = delete(file, transferInfo, actionAllInfo)
+                if (!deleted && incompleteDirStack.isNotEmpty()) {
+                    incompleteDirStack[incompleteDirStack.lastIndex] = true
+                }
                 throwIfInterrupted()
                 return FileVisitResult.CONTINUE
             }
@@ -992,11 +1031,23 @@ class DeleteFileJob(private val paths: List<Path>) : FileJob() {
                 directory: Path,
                 exception: IOException?
             ): FileVisitResult {
+                val isIncomplete = incompleteDirStack.removeLast()
                 // TODO: Prompt retry, skip, skip-all or abort.
                 if (exception != null) {
                     throw exception
                 }
-                delete(directory, transferInfo, actionAllInfo)
+                if (isIncomplete) {
+                    if (incompleteDirStack.isNotEmpty()) {
+                        incompleteDirStack[incompleteDirStack.lastIndex] = true
+                    }
+                    transferInfo.skipFileIgnoringSize()
+                    postDeleteNotification(transferInfo, directory)
+                } else {
+                    val deleted = delete(directory, transferInfo, actionAllInfo)
+                    if (!deleted && incompleteDirStack.isNotEmpty()) {
+                        incompleteDirStack[incompleteDirStack.lastIndex] = true
+                    }
+                }
                 throwIfInterrupted()
                 return FileVisitResult.CONTINUE
             }
@@ -1005,7 +1056,11 @@ class DeleteFileJob(private val paths: List<Path>) : FileJob() {
 }
 
 @Throws(IOException::class)
-private fun FileJob.delete(path: Path, transferInfo: TransferInfo?, actionAllInfo: ActionAllInfo) {
+private fun FileJob.delete(
+    path: Path,
+    transferInfo: TransferInfo?,
+    actionAllInfo: ActionAllInfo
+): Boolean {
     var retry: Boolean
     do {
         retry = false
@@ -1015,16 +1070,17 @@ private fun FileJob.delete(path: Path, transferInfo: TransferInfo?, actionAllInf
                 transferInfo.incrementTransferredFileCount()
                 postDeleteNotification(transferInfo, path)
             }
-        } catch (e: InterruptedIOException) {
-            throw e
         } catch (e: IOException) {
+            if (e.isCancellation()) {
+                throw e
+            }
             e.printStackTrace()
             if (actionAllInfo.skipDeleteError) {
                 if (transferInfo != null) {
                     transferInfo.skipFileIgnoringSize()
                     postDeleteNotification(transferInfo, path)
                 }
-                return
+                return false
             }
             if (e is UserActionRequiredException) {
                 val result = showUserAction(e)
@@ -1057,20 +1113,21 @@ private fun FileJob.delete(path: Path, transferInfo: TransferInfo?, actionAllInf
                         transferInfo.skipFileIgnoringSize()
                         postDeleteNotification(transferInfo, path)
                     }
-                    return
+                    return false
                 }
                 FileJobErrorAction.CANCELED -> {
                     if (transferInfo != null) {
                         transferInfo.skipFileIgnoringSize()
                         postDeleteNotification(transferInfo, path)
                     }
-                    return
+                    return false
                 }
                 FileJobErrorAction.NEUTRAL -> throw InterruptedIOException()
                 else -> throw AssertionError(result.action)
             }
         }
     } while (retry)
+    return true
 }
 
 private fun FileJob.postDeleteNotification(transferInfo: TransferInfo, currentPath: Path) {
@@ -1086,14 +1143,22 @@ class MoveFileJob(private val sources: List<Path>, private val targetDirectory: 
         val sourcesToMove = mutableListOf<Path>()
         for (source in sources) {
             val target = targetDirectory.resolveForeign(source.fileName)
-            try {
-                moveAtomically(source, target)
-            } catch (e: InterruptedIOException) {
-                throw e
-            } catch (e: IOException) {
-                sourcesToMove.add(source)
+            if (source.provider == target.provider) {
+                try {
+                    moveAtomically(source, target)
+                    throwIfInterrupted()
+                    continue
+                } catch (e: IOException) {
+                    if (e.isCancellation()) {
+                        throw e
+                    }
+                }
             }
+            sourcesToMove.add(source)
             throwIfInterrupted()
+        }
+        if (sourcesToMove.isEmpty()) {
+            return
         }
         val scanInfo = scan(sourcesToMove, R.plurals.file_job_move_scan_notification_title_format)
         val transferInfo = TransferInfo(scanInfo, targetDirectory)
@@ -1112,40 +1177,64 @@ class MoveFileJob(private val sources: List<Path>, private val targetDirectory: 
         transferInfo: TransferInfo,
         actionAllInfo: ActionAllInfo
     ) {
+        val tryAtomicMove = source.provider == target.provider
+        val targetStack = ArrayDeque<Path>()
+        val incompleteDirStack = ArrayDeque<Boolean>()
         Files.walkFileTree(source, object : SimpleFileVisitor<Path>() {
             @Throws(IOException::class)
             override fun preVisitDirectory(
                 directory: Path,
                 attributes: BasicFileAttributes
             ): FileVisitResult {
-                val directoryInTarget = target.resolveForeign(source.relativize(directory))
-                try {
-                    moveAtomically(directory, directoryInTarget)
-                    throwIfInterrupted()
-                    return FileVisitResult.SKIP_SUBTREE
-                } catch (e: InterruptedIOException) {
-                    throw e
-                } catch (e: IOException) {
-                    e.printStackTrace()
+                val directoryInTarget = targetStack.lastOrNull()?.resolveForeign(directory.fileName)
+                    ?: target
+                if (tryAtomicMove) {
+                    try {
+                        moveAtomically(directory, directoryInTarget)
+                        throwIfInterrupted()
+                        return FileVisitResult.SKIP_SUBTREE
+                    } catch (e: IOException) {
+                        if (e.isCancellation()) {
+                            throw e
+                        }
+                        e.printStackTrace()
+                    }
                 }
-                val copied = copyForMove(directory, directoryInTarget, transferInfo, actionAllInfo)
+                val actualTarget = copyForMove(
+                    directory, directoryInTarget, transferInfo, actionAllInfo
+                )
                 throwIfInterrupted()
-                return if (copied) FileVisitResult.CONTINUE else FileVisitResult.SKIP_SUBTREE
+                return if (actualTarget != null) {
+                    targetStack.addLast(actualTarget)
+                    incompleteDirStack.addLast(false)
+                    FileVisitResult.CONTINUE
+                } else {
+                    if (incompleteDirStack.isNotEmpty()) {
+                        incompleteDirStack[incompleteDirStack.lastIndex] = true
+                    }
+                    FileVisitResult.SKIP_SUBTREE
+                }
             }
 
             @Throws(IOException::class)
             override fun visitFile(file: Path, attributes: BasicFileAttributes): FileVisitResult {
-                val fileInTarget = target.resolveForeign(source.relativize(file))
-                try {
-                    moveAtomically(file, fileInTarget)
-                    throwIfInterrupted()
-                    return FileVisitResult.CONTINUE
-                } catch (e: InterruptedIOException) {
-                    throw e
-                } catch (e: IOException) {
-                    e.printStackTrace()
+                val fileInTarget = targetStack.lastOrNull()?.resolveForeign(file.fileName) ?: target
+                if (tryAtomicMove) {
+                    try {
+                        moveAtomically(file, fileInTarget)
+                        throwIfInterrupted()
+                        return FileVisitResult.CONTINUE
+                    } catch (e: IOException) {
+                        if (e.isCancellation()) {
+                            throw e
+                        }
+                        e.printStackTrace()
+                    }
                 }
-                moveByCopy(file, fileInTarget, transferInfo, actionAllInfo)
+                val movedTarget = moveByCopy(file, fileInTarget, transferInfo, actionAllInfo)
+                if (movedTarget == null && incompleteDirStack.isNotEmpty()) {
+                    incompleteDirStack[incompleteDirStack.lastIndex] = true
+                }
                 throwIfInterrupted()
                 return FileVisitResult.CONTINUE
             }
@@ -1160,11 +1249,22 @@ class MoveFileJob(private val sources: List<Path>, private val targetDirectory: 
             override fun postVisitDirectory(
                 directory: Path,
                 exception: IOException?
-            ): FileVisitResult? {
+            ): FileVisitResult {
+                targetStack.removeLast()
+                val isIncomplete = incompleteDirStack.removeLast()
                 if (exception != null) {
                     throw exception
                 }
-                delete(directory, null, actionAllInfo)
+                if (isIncomplete) {
+                    if (incompleteDirStack.isNotEmpty()) {
+                        incompleteDirStack[incompleteDirStack.lastIndex] = true
+                    }
+                } else {
+                    val deleted = delete(directory, null, actionAllInfo)
+                    if (!deleted && incompleteDirStack.isNotEmpty()) {
+                        incompleteDirStack[incompleteDirStack.lastIndex] = true
+                    }
+                }
                 throwIfInterrupted()
                 return FileVisitResult.CONTINUE
             }
@@ -1178,7 +1278,7 @@ private fun FileJob.copyForMove(
     target: Path,
     transferInfo: TransferInfo,
     actionAllInfo: ActionAllInfo
-): Boolean = copyOrMove(source, target, CopyMoveType.MOVE, true, true, transferInfo, actionAllInfo)
+): Path? = copyOrMove(source, target, CopyMoveType.MOVE, true, true, transferInfo, actionAllInfo)
 
 @Throws(IOException::class)
 private fun FileJob.moveAtomically(source: Path, target: Path) {
@@ -1191,7 +1291,7 @@ private fun FileJob.moveByCopy(
     target: Path,
     transferInfo: TransferInfo,
     actionAllInfo: ActionAllInfo
-): Boolean =
+): Path? =
     copyOrMove(source, target, CopyMoveType.MOVE, false, true, transferInfo, actionAllInfo)
 
 // @see https://github.com/GNOME/nautilus/blob/master/src/nautilus-file-operations.c copy_move_file
@@ -1204,14 +1304,14 @@ private fun FileJob.copyOrMove(
     copyAttributes: Boolean,
     transferInfo: TransferInfo,
     actionAllInfo: ActionAllInfo
-): Boolean {
+): Path? {
     val targetParent = target.parent
     if (targetParent.startsWith(source)) {
         // Don't allow copy/move into the source itself.
         if (actionAllInfo.skipCopyMoveIntoItself) {
             transferInfo.skipFile(source)
             postCopyMoveNotification(transferInfo, source, type)
-            return false
+            return null
         }
         val result = showErrorDialog(
             getString(
@@ -1235,12 +1335,12 @@ private fun FileJob.copyOrMove(
                 }
                 transferInfo.skipFile(source)
                 postCopyMoveNotification(transferInfo, source, type)
-                false
+                null
             }
             FileJobErrorAction.CANCELED -> {
                 transferInfo.skipFile(source)
                 postCopyMoveNotification(transferInfo, source, type)
-                false
+                null
             }
             FileJobErrorAction.NEGATIVE -> throw InterruptedIOException()
             else -> throw AssertionError(result.action)
@@ -1251,7 +1351,7 @@ private fun FileJob.copyOrMove(
         if (actionAllInfo.skipCopyMoveOverItself) {
             transferInfo.skipFile(source)
             postCopyMoveNotification(transferInfo, source, type)
-            return false
+            return null
         }
         val result = showErrorDialog(
             getString(
@@ -1275,12 +1375,12 @@ private fun FileJob.copyOrMove(
                 }
                 transferInfo.skipFile(source)
                 postCopyMoveNotification(transferInfo, source, type)
-                false
+                null
             }
             FileJobErrorAction.CANCELED -> {
                 transferInfo.skipFile(source)
                 postCopyMoveNotification(transferInfo, source, type)
-                false
+                null
             }
             FileJobErrorAction.NEGATIVE -> throw InterruptedIOException()
             else -> throw AssertionError(result.action)
@@ -1329,7 +1429,7 @@ private fun FileJob.copyOrMove(
             if (isMerge && actionAllInfo.merge) {
                 transferInfo.addTransferredFile(target)
                 postCopyMoveNotification(transferInfo, source, type)
-                return true
+                return target
             } else if (!isMerge && actionAllInfo.replace) {
                 replaceExisting = true
                 retry = true
@@ -1338,7 +1438,7 @@ private fun FileJob.copyOrMove(
                 || (!isMerge && actionAllInfo.skipReplace)) {
                 transferInfo.skipFile(source)
                 postCopyMoveNotification(transferInfo, source, type)
-                return false
+                return null
             }
             val result = showConflictDialog(sourceFile, targetFile, type)
             return when (result.action) {
@@ -1353,7 +1453,7 @@ private fun FileJob.copyOrMove(
                     if (isMerge) {
                         transferInfo.addTransferredFile(target)
                         postCopyMoveNotification(transferInfo, source, type)
-                        true
+                        target
                     } else {
                         replaceExisting = true
                         retry = true
@@ -1375,12 +1475,12 @@ private fun FileJob.copyOrMove(
                     }
                     transferInfo.skipFile(source)
                     postCopyMoveNotification(transferInfo, source, type)
-                    false
+                    null
                 }
                 FileJobConflictAction.CANCELED -> {
                     transferInfo.skipFile(source)
                     postCopyMoveNotification(transferInfo, source, type)
-                    false
+                    null
                 }
                 FileJobConflictAction.CANCEL -> throw InterruptedIOException()
             }
@@ -1393,18 +1493,18 @@ private fun FileJob.copyOrMove(
                 continue
             }
             throw e
-        } catch (e: InterruptedIOException) {
-            transferInfo.subtractFromTransferredSize(attemptTransferredSize)
-            ForeignCopyMove.discardResumable(source, target)
-            throw e
         } catch (e: IOException) {
             transferInfo.subtractFromTransferredSize(attemptTransferredSize)
+            if (e.isCancellation()) {
+                ForeignCopyMove.discardResumable(source, target)
+                throw e
+            }
             e.printStackTrace()
             if (actionAllInfo.skipCopyMoveError) {
                 ForeignCopyMove.discardResumable(source, target)
                 transferInfo.skipFile(source)
                 postCopyMoveNotification(transferInfo, source, type)
-                return false
+                return null
             }
             if (e is UserActionRequiredException) {
                 val result = showUserAction(e)
@@ -1446,13 +1546,13 @@ private fun FileJob.copyOrMove(
                     }
                     transferInfo.skipFile(source)
                     postCopyMoveNotification(transferInfo, source, type)
-                    false
+                    null
                 }
                 FileJobErrorAction.CANCELED -> {
                     ForeignCopyMove.discardResumable(source, target)
                     transferInfo.skipFile(source)
                     postCopyMoveNotification(transferInfo, source, type)
-                    false
+                    null
                 }
                 FileJobErrorAction.NEUTRAL -> {
                     ForeignCopyMove.discardResumable(source, target)
@@ -1461,7 +1561,7 @@ private fun FileJob.copyOrMove(
             }
         }
     } while (retry)
-    return true
+    return target
 }
 
 private fun FileJob.postCopyMoveNotification(
@@ -1553,12 +1653,10 @@ private fun FileJob.open(
     val targetFile = cacheDirectory.resolveForeign(targetFileName)
     val transferInfo = TransferInfo(scanInfo, cacheDirectory)
     val actionAllInfo = ActionAllInfo(replace = true)
-    val copied = copy(file, targetFile, isExtract, transferInfo, actionAllInfo)
-    if (!copied) {
-        return
-    }
+    val copiedTarget = copy(file, targetFile, isExtract, transferInfo, actionAllInfo)
+        ?: return
     BackgroundActivityStarter.startActivity(
-        intentCreator(targetFile), getString(notificationTitleFormatRes, targetFileName),
+        intentCreator(copiedTarget), getString(notificationTitleFormatRes, targetFileName),
         getString(notificationTextRes), service
     )
 }
@@ -1578,9 +1676,10 @@ private fun FileJob.rename(path: Path, newPath: Path) {
         retry = false
         try {
             moveAtomically(path, newPath)
-        } catch (e: InterruptedIOException) {
-            throw e
         } catch (e: IOException) {
+            if (e.isCancellation()) {
+                throw e
+            }
             e.printStackTrace()
             if (e is UserActionRequiredException) {
                 val result = showUserAction(e)
@@ -1673,9 +1772,10 @@ private fun FileJob.restoreSeLinuxContext(
             path.restoreSeLinuxContext(*options)
             transferInfo.incrementTransferredFileCount()
             postRestoreSeLinuxContextNotification(transferInfo, path)
-        } catch (e: InterruptedIOException) {
-            throw e
         } catch (e: IOException) {
+            if (e.isCancellation()) {
+                throw e
+            }
             e.printStackTrace()
             if (actionAllInfo.skipRestoreSeLinuxContextError) {
                 transferInfo.skipFileIgnoringSize()
@@ -1818,9 +1918,10 @@ private fun FileJob.setGroup(
             path.setGroup(group, *options)
             transferInfo.incrementTransferredFileCount()
             postSetGroupNotification(transferInfo, path)
-        } catch (e: InterruptedIOException) {
-            throw e
         } catch (e: IOException) {
+            if (e.isCancellation()) {
+                throw e
+            }
             e.printStackTrace()
             if (actionAllInfo.skipSetGroupError) {
                 transferInfo.skipFileIgnoringSize()
@@ -1964,9 +2065,10 @@ private fun FileJob.setMode(
             path.setMode(mode)
             transferInfo.incrementTransferredFileCount()
             postSetModeNotification(transferInfo, path)
-        } catch (e: InterruptedIOException) {
-            throw e
         } catch (e: IOException) {
+            if (e.isCancellation()) {
+                throw e
+            }
             e.printStackTrace()
             if (actionAllInfo.skipSetModeError) {
                 transferInfo.skipFileIgnoringSize()
@@ -2084,9 +2186,10 @@ private fun FileJob.setOwner(
             path.setOwner(owner, *options)
             transferInfo.incrementTransferredFileCount()
             postSetOwnerNotification(transferInfo, path)
-        } catch (e: InterruptedIOException) {
-            throw e
         } catch (e: IOException) {
+            if (e.isCancellation()) {
+                throw e
+            }
             e.printStackTrace()
             if (actionAllInfo.skipSetOwnerError) {
                 transferInfo.skipFileIgnoringSize()
@@ -2212,9 +2315,10 @@ private fun FileJob.setSeLinuxContext(
             path.setSeLinuxContext(seLinuxContext.toByteString(), *options)
             transferInfo.incrementTransferredFileCount()
             postSetSeLinuxContextNotification(transferInfo, path)
-        } catch (e: InterruptedIOException) {
-            throw e
         } catch (e: IOException) {
+            if (e.isCancellation()) {
+                throw e
+            }
             e.printStackTrace()
             if (actionAllInfo.skipSetSeLinuxContextError) {
                 transferInfo.skipFileIgnoringSize()
@@ -2308,9 +2412,10 @@ private fun FileJob.write(file: Path, content: ByteArray): Boolean {
                 }
                 postWriteNotification(transferInfo)
             }
-        } catch (e: InterruptedIOException) {
-            throw e
         } catch (e: IOException) {
+            if (e.isCancellation()) {
+                throw e
+            }
             e.printStackTrace()
             if (e is UserActionRequiredException) {
                 val result = showUserAction(e)

@@ -55,6 +55,7 @@ import me.zhanghai.android.files.util.withoutPenaltyDeathOnNetwork
 import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedByInterruptException
@@ -388,6 +389,7 @@ class FileProvider : ContentProvider() {
                     is InvalidFileNameException -> OsConstants.EINVAL
                     is IsDirectoryException -> OsConstants.EISDIR
                     is NoSuchFileException -> OsConstants.ENOENT
+                    is SocketTimeoutException -> OsConstants.ETIMEDOUT
                     is ClosedByInterruptException, is InterruptedIOException -> OsConstants.EINTR
                     else -> OsConstants.EIO
                 }

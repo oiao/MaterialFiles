@@ -15,6 +15,7 @@ import me.zhanghai.android.files.util.Stateful
 import me.zhanghai.android.files.util.Success
 import me.zhanghai.android.files.util.toHexString
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicLong
 
@@ -66,10 +67,10 @@ class ChecksumInfoLiveData(path: Path) : PathObserverLiveData<Stateful<ChecksumI
                 Success(checksumInfo)
             } catch (e: InterruptedException) {
                 return@submit
-            } catch (e: InterruptedIOException) {
-                return@submit
             } catch (e: Exception) {
-                if (Thread.currentThread().isInterrupted || loadGeneration.get() != generation) {
+                if ((e is InterruptedIOException && e !is SocketTimeoutException)
+                    || Thread.currentThread().isInterrupted
+                    || loadGeneration.get() != generation) {
                     return@submit
                 }
                 Failure(previousValue, e)

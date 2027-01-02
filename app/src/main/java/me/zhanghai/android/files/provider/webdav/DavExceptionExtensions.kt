@@ -12,6 +12,7 @@ import java8.nio.file.NoSuchFileException
 import me.zhanghai.android.files.provider.webdav.client.DavIOException
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 
 fun DavException.toFileSystemException(
     file: String?,
@@ -20,7 +21,7 @@ fun DavException.toFileSystemException(
     return when (this) {
         is DavIOException -> {
             val ioCause = cause
-            if (ioCause is InterruptedIOException) {
+            if (ioCause is InterruptedIOException && ioCause !is SocketTimeoutException) {
                 return ioCause
             }
             return FileSystemException(file, other, message).apply { initCause(ioCause) }

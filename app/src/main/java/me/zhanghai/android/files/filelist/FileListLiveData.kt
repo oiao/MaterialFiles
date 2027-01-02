@@ -18,6 +18,7 @@ import me.zhanghai.android.files.util.Stateful
 import me.zhanghai.android.files.util.Success
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicLong
 
@@ -66,7 +67,10 @@ class FileListLiveData(
                         try {
                             fileList.add(childPath.loadFileItem())
                         } catch (e: InterruptedIOException) {
-                            return@submit
+                            if (e !is SocketTimeoutException) {
+                                return@submit
+                            }
+                            e.printStackTrace()
                         } catch (e: DirectoryIteratorException) {
                             // TODO: Ignoring such a file can be misleading and we need to support
                             //  files without information.
@@ -86,10 +90,10 @@ class FileListLiveData(
                 }
             } catch (e: InterruptedException) {
                 return@submit
-            } catch (e: InterruptedIOException) {
-                return@submit
             } catch (e: Exception) {
-                if (Thread.currentThread().isInterrupted || loadGeneration.get() != generation) {
+                if ((e is InterruptedIOException && e !is SocketTimeoutException)
+                    || Thread.currentThread().isInterrupted
+                    || loadGeneration.get() != generation) {
                     return@submit
                 }
                 Failure(previousValue, e)

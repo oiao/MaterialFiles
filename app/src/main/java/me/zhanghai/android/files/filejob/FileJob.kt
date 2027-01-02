@@ -8,6 +8,7 @@ package me.zhanghai.android.files.filejob
 import me.zhanghai.android.files.util.showToast
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 abstract class FileJob {
@@ -22,8 +23,13 @@ abstract class FileJob {
             run()
             // TODO: Toast
         } catch (e: InterruptedIOException) {
-            // TODO
-            e.printStackTrace()
+            if (e is SocketTimeoutException) {
+                e.printStackTrace()
+                service.showToast(e.toString())
+            } else {
+                // TODO
+                e.printStackTrace()
+            }
         } catch (e: Exception) {
             e.printStackTrace()
             service.showToast(e.toString())
