@@ -334,15 +334,15 @@ internal object ForeignCopyMove {
 
         try {
             promotePartFile(partPath, target, copyOptions.replaceExisting)
-        } catch (e: IOException) {
+        } catch (t: Throwable) {
             try {
                 partPath.deleteIfExists()
             } catch (e2: IOException) {
-                e.addSuppressed(e2)
+                t.addSuppressed(e2)
             } catch (e2: UnsupportedOperationException) {
-                e.addSuppressed(e2)
+                t.addSuppressed(e2)
             }
-            throw e
+            throw t
         }
         return true
     }
@@ -475,9 +475,9 @@ internal object ForeignCopyMove {
         writeAndVerifyStream(inputStream, outputStream, partPath, knownSize, copyOptions)
         try {
             promotePartFile(partPath, target, copyOptions.replaceExisting)
-        } catch (e: IOException) {
+        } catch (t: Throwable) {
             deletePartQuietly(partPath)
-            throw e
+            throw t
         }
         return true
     }
@@ -512,6 +512,9 @@ internal object ForeignCopyMove {
     }
 
     internal fun buildPartPath(target: Path, token: String = generatePartToken()): Path? {
+        if (target.parent == null) {
+            return null
+        }
         val fileName = target.fileName?.toString() ?: return null
         val partName = ".$fileName.$token$PART_FILE_SUFFIX"
         if (partName.toByteArray(Charsets.UTF_8).size > 255) {
