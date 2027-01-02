@@ -9,6 +9,7 @@ import android.system.OsConstants
 import java8.nio.file.FileSystemException
 import java8.nio.file.Path
 import me.zhanghai.android.files.provider.common.DelegateInputStream
+import me.zhanghai.android.files.provider.common.SynchronousReadInputStream
 import me.zhanghai.android.libarchive.ArchiveException
 import java.io.IOException
 import java.io.InputStream
@@ -31,7 +32,7 @@ fun ArchiveException.toFileSystemOrInterruptedIOException(file: Path): IOExcepti
 class ArchiveExceptionInputStream(
     inputStream: InputStream,
     private val file: Path
-) : DelegateInputStream(inputStream) {
+) : DelegateInputStream(inputStream), SynchronousReadInputStream {
     @Throws(IOException::class)
     override fun read(): Int =
         try {

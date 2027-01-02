@@ -25,6 +25,7 @@ import me.zhanghai.android.files.provider.common.ByteStringBuilder
 import me.zhanghai.android.files.provider.common.ByteStringListPathCreator
 import me.zhanghai.android.files.provider.common.DelegateInputStream
 import me.zhanghai.android.files.provider.common.IsDirectoryException
+import me.zhanghai.android.files.provider.common.SynchronousReadInputStream
 import me.zhanghai.android.files.provider.common.toByteString
 import me.zhanghai.android.libarchive.ArchiveException
 import java.io.IOException
@@ -226,14 +227,19 @@ internal class ArchiveFileSystem(
         inputStream: InputStream,
         private val session: ArchiveReader.Session,
         private val generation: Long
-    ) : DelegateInputStream(inputStream) {
+    ) : DelegateInputStream(inputStream), SynchronousReadInputStream {
         private var failed = false
+        private var eofReached = false
         private var closed = false
 
         @Throws(IOException::class)
         override fun read(): Int =
             try {
-                super.read()
+                super.read().also {
+                    if (it == -1) {
+                        eofReached = true
+                    }
+                }
             } catch (e: Exception) {
                 failed = true
                 throw e
@@ -242,7 +248,11 @@ internal class ArchiveFileSystem(
         @Throws(IOException::class)
         override fun read(b: ByteArray): Int =
             try {
-                super.read(b)
+                super.read(b).also {
+                    if (it == -1) {
+                        eofReached = true
+                    }
+                }
             } catch (e: Exception) {
                 failed = true
                 throw e
@@ -251,7 +261,11 @@ internal class ArchiveFileSystem(
         @Throws(IOException::class)
         override fun read(b: ByteArray, off: Int, len: Int): Int =
             try {
-                super.read(b, off, len)
+                super.read(b, off, len).also {
+                    if (it == -1) {
+                        eofReached = true
+                    }
+                }
             } catch (e: Exception) {
                 failed = true
                 throw e
@@ -279,7 +293,7 @@ internal class ArchiveFileSystem(
                 closeSessionQuietly(session)
                 throw e
             }
-            if (failed) {
+            if (failed || !eofReached) {
                 closeSessionQuietly(session)
             } else {
                 returnSession(session, generation)

@@ -84,14 +84,19 @@ abstract class AbstractFileByteChannel(
             return 0
         }
         synchronized(ioLock) {
-            if (isAppend) {
-                onAppend(source)
-                position = onSize()
-            } else {
-                onWrite(position, source)
-                position += remaining - source.remaining()
+            readBuffer.invalidate(position)
+            try {
+                if (isAppend) {
+                    onAppend(source)
+                    position = onSize()
+                } else {
+                    onWrite(position, source)
+                    position += remaining - source.remaining()
+                }
+                return remaining - source.remaining()
+            } finally {
+                readBuffer.invalidate(position)
             }
-            return remaining - source.remaining()
         }
     }
 
@@ -117,6 +122,7 @@ abstract class AbstractFileByteChannel(
 
     final override fun position(newPosition: Long): SeekableByteChannel {
         ensureOpen()
+        require(newPosition >= 0)
         if (isAppend) {
             // Ignored.
             return this
@@ -143,8 +149,13 @@ abstract class AbstractFileByteChannel(
             if (size >= currentSize) {
                 return this
             }
-            onTruncate(size)
-            position = position.coerceAtMost(size)
+            readBuffer.invalidate(position)
+            try {
+                onTruncate(size)
+                position = position.coerceAtMost(size)
+            } finally {
+                readBuffer.invalidate(position)
+            }
         }
         return this
     }
@@ -266,6 +277,12 @@ abstract class AbstractFileByteChannel(
         private fun readIntoBufferAsync(): Future<ByteBuffer> =
             onReadAsync(bufferedPosition, BUFFER_SIZE, TIMEOUT_MILLIS)
 
+        fun invalidate(newPosition: Long) {
+            cancelPendingRead()
+            buffer.limit(0)
+            bufferedPosition = newPosition
+        }
+
         fun reposition(oldPosition: Long, newPosition: Long) {
             if (newPosition == oldPosition) {
                 return
@@ -274,9 +291,7 @@ abstract class AbstractFileByteChannel(
             if (newBufferPosition in 0..buffer.limit()) {
                 buffer.position(newBufferPosition.toInt())
             } else {
-                cancelPendingRead()
-                buffer.limit(0)
-                bufferedPosition = newPosition
+                invalidate(newPosition)
             }
         }
 
