@@ -55,11 +55,7 @@ class SearchFileListLiveData(
                         val fileItem = try {
                             childPath.loadFileItem()
                         } catch (e: InterruptedIOException) {
-                            if (e !is SocketTimeoutException) {
-                                throw e
-                            }
-                            e.printStackTrace()
-                            continue
+                            throw e
                         } catch (e: IOException) {
                             e.printStackTrace()
                             // TODO: Support file without information.

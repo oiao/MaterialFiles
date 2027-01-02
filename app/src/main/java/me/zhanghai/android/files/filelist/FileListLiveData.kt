@@ -67,10 +67,10 @@ class FileListLiveData(
                         try {
                             fileList.add(childPath.loadFileItem())
                         } catch (e: InterruptedIOException) {
-                            if (e !is SocketTimeoutException) {
-                                return@submit
+                            if (e is SocketTimeoutException) {
+                                throw e
                             }
-                            e.printStackTrace()
+                            return@submit
                         } catch (e: DirectoryIteratorException) {
                             // TODO: Ignoring such a file can be misleading and we need to support
                             //  files without information.
