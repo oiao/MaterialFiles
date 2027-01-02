@@ -2,4 +2,4 @@
 - Faster archive extraction, directory listing, sorting, search, and checksum calculation.
 - Hardened credential encryption, privacy defaults, FTP server safety, and root service handling.
 - Fixed FileProvider, thumbnail/PDF loading, copy/move overwrite, and Android 15+ service timeout issues.
-- Other bug fixes and improvements.
+- Removed analytics and updated core libraries (SMBJ, libsu, libarchive, SSHJ, commons-net).
