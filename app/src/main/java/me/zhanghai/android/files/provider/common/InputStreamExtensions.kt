@@ -45,13 +45,16 @@ fun InputStream.copyTo(
     outputStream: OutputStream,
     intervalMillis: Long,
     listener: ((Long) -> Unit)?
-) {
+): Long {
     val firstBuffer = ByteArray(BUFFER_SIZE)
     var lastProgressMillis = System.currentTimeMillis()
     var copiedSize = 0L
+    var totalCopiedSize = 0L
 
     fun recordWritten(size: Int) {
-        copiedSize += size.toLong()
+        val delta = size.toLong()
+        copiedSize += delta
+        totalCopiedSize += delta
         throwIfInterrupted()
         val currentTimeMillis = System.currentTimeMillis()
         if (listener != null && currentTimeMillis >= lastProgressMillis + intervalMillis) {
@@ -64,7 +67,7 @@ fun InputStream.copyTo(
     val firstRead = read(firstBuffer)
     if (firstRead == -1) {
         listener?.invoke(0)
-        return
+        return 0L
     }
     outputStream.write(firstBuffer, 0, firstRead)
     recordWritten(firstRead)
@@ -72,7 +75,7 @@ fun InputStream.copyTo(
     val secondRead = read(firstBuffer)
     if (secondRead == -1) {
         listener?.invoke(copiedSize)
-        return
+        return totalCopiedSize
     }
 
     // Stream has multiple chunks: overlap subsequent source reads with destination writes.
@@ -131,7 +134,7 @@ fun InputStream.copyTo(
             recordWritten(readSize)
         }
         listener?.invoke(copiedSize)
-        return
+        return totalCopiedSize
     }
 
     var eofReached = false
@@ -163,6 +166,7 @@ fun InputStream.copyTo(
             }
         }
         listener?.invoke(copiedSize)
+        return totalCopiedSize
     } finally {
         cancelled.set(true)
         filledQueue.clear()

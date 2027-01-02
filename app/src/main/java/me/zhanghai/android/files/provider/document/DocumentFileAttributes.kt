@@ -20,7 +20,8 @@ internal class DocumentFileAttributes(
     override val mimeType: String?,
     override val size: Long,
     override val fileKey: Parcelable,
-    private val flags: Int
+    private val flags: Int,
+    override val isSizeKnown: Boolean = true
 ) : AbstractContentProviderFileAttributes() {
     fun flags(): Int = flags
 
@@ -30,11 +31,14 @@ internal class DocumentFileAttributes(
             mimeType: String?,
             size: Long,
             flags: Int,
-            uri: Uri
+            uri: Uri,
+            isSizeKnown: Boolean = true
         ): DocumentFileAttributes {
             val lastModifiedTime = FileTime.from(Instant.ofEpochMilli(lastModifiedTimeMillis))
             val fileKey = uri
-            return DocumentFileAttributes(lastModifiedTime, mimeType, size, fileKey, flags)
+            return DocumentFileAttributes(
+                lastModifiedTime, mimeType, size, fileKey, flags, isSizeKnown
+            )
         }
     }
 }

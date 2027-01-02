@@ -34,6 +34,7 @@ internal class DocumentFileAttributeView(
         var lastModifiedTimeMillis: Long
         var mimeType: String?
         var size: Long
+        var isSizeKnown: Boolean
         var flags: Int
         try {
             DocumentResolver.queryDocument(path, uri).use { cursor ->
@@ -42,13 +43,17 @@ internal class DocumentFileAttributeView(
                     DocumentsContract.Document.COLUMN_LAST_MODIFIED
                 ) ?: 0
                 mimeType = cursor.getString(DocumentsContract.Document.COLUMN_MIME_TYPE)
-                size = cursor.getLong(DocumentsContract.Document.COLUMN_SIZE) ?: 0
+                val rawSize = cursor.getLong(DocumentsContract.Document.COLUMN_SIZE)
+                isSizeKnown = rawSize != null && rawSize >= 0L
+                size = rawSize?.takeIf { it >= 0L } ?: 0L
                 flags = cursor.getInt(DocumentsContract.Document.COLUMN_FLAGS) ?: 0
             }
         } catch (e: ResolverException) {
             throw e.toFileSystemException(path.toString())
         }
-        return DocumentFileAttributes.from(lastModifiedTimeMillis, mimeType, size, flags, uri)
+        return DocumentFileAttributes.from(
+            lastModifiedTimeMillis, mimeType, size, flags, uri, isSizeKnown
+        )
     }
 
     override fun setTimes(

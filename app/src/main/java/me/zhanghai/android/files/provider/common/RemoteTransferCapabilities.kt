@@ -14,6 +14,14 @@ interface AbortableOutputStream {
     fun abort()
 }
 
+interface TrackedUploadOutputStream : AbortableOutputStream {
+    /** Highest contiguous file offset whose writes have all been acknowledged by the server. */
+    val verifiedContiguousOffset: Long
+
+    /** True if writes past [verifiedContiguousOffset] may have been submitted before a failure. */
+    val hasUncertainWrites: Boolean
+}
+
 interface RemoteTransferProvider {
     fun supportsAtomicPartUpload(): Boolean = true
 

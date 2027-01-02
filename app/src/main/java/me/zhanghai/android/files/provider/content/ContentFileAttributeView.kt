@@ -27,12 +27,14 @@ internal class ContentFileAttributeView(
         } catch (e: ResolverException) {
             throw e.toFileSystemException(path.toString())
         }
-        val size = try {
+        val rawSize = try {
             Resolver.getSize(uri)
         } catch (e: ResolverException) {
             throw e.toFileSystemException(path.toString())
-        } ?: 0
-        return ContentFileAttributes.from(mimeType, size, uri)
+        }
+        val isSizeKnown = rawSize != null && rawSize >= 0L
+        val size = rawSize?.takeIf { it >= 0L } ?: 0L
+        return ContentFileAttributes.from(mimeType, size, uri, isSizeKnown)
     }
 
     override fun setTimes(

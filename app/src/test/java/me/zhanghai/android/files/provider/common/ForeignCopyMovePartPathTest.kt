@@ -69,26 +69,34 @@ class ForeignCopyMovePartPathTest {
     }
 
     @Test
-    fun buildPartPathBuildsHiddenSiblingForNormalName() {
+    fun buildPartPathBuildsUniqueHiddenSiblingForNormalName() {
         val target = FakePath("/Movies/Big Buck Bunny.mkv")
-        val part = ForeignCopyMove.buildPartPath(target)
-        assertEquals("/Movies/.Big Buck Bunny.mkv${ForeignCopyMove.PART_FILE_SUFFIX}", part.toString())
+        val part1 = ForeignCopyMove.buildPartPath(target)
+        val part2 = ForeignCopyMove.buildPartPath(target)
+        val explicit = ForeignCopyMove.buildPartPath(target, token = "a1b2c3d4")
+        assertEquals(
+            "/Movies/.Big Buck Bunny.mkv.a1b2c3d4${ForeignCopyMove.PART_FILE_SUFFIX}",
+            explicit.toString()
+        )
+        org.junit.Assert.assertNotEquals(part1.toString(), part2.toString())
     }
 
     @Test
     fun buildPartPathReturnsNullWhenNameExceeds255Utf8Bytes() {
-        val maxAsciiName = "a".repeat(255 - 1 - ForeignCopyMove.PART_FILE_SUFFIX.length)
+        val token = "01234567"
+        val overhead = 1 + 1 + token.length + ForeignCopyMove.PART_FILE_SUFFIX.length
+        val maxAsciiName = "a".repeat(255 - overhead)
         assertEquals(
-            "/dir/.$maxAsciiName${ForeignCopyMove.PART_FILE_SUFFIX}",
-            ForeignCopyMove.buildPartPath(FakePath("/dir/$maxAsciiName")).toString()
+            "/dir/.$maxAsciiName.$token${ForeignCopyMove.PART_FILE_SUFFIX}",
+            ForeignCopyMove.buildPartPath(FakePath("/dir/$maxAsciiName"), token).toString()
         )
 
-        val tooLongAscii = "a".repeat(255 - ForeignCopyMove.PART_FILE_SUFFIX.length)
-        assertNull(ForeignCopyMove.buildPartPath(FakePath("/dir/$tooLongAscii")))
+        val tooLongAscii = "a".repeat(255 - overhead + 1)
+        assertNull(ForeignCopyMove.buildPartPath(FakePath("/dir/$tooLongAscii"), token))
 
         // Multi-byte UTF-8 characters (3 bytes each) exceeding 255 bytes despite <255 chars.
         val tooLongUtf8 = "映".repeat(85)
-        assertNull(ForeignCopyMove.buildPartPath(FakePath("/dir/$tooLongUtf8")))
+        assertNull(ForeignCopyMove.buildPartPath(FakePath("/dir/$tooLongUtf8"), token))
     }
 
     @Test
