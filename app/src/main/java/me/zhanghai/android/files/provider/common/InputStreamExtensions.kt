@@ -10,6 +10,7 @@ import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadFactory
@@ -18,6 +19,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Marker for [InputStream] implementations backed by non-thread-safe or non-interruptible native
+ * sessions (such as libarchive) that must be read synchronously on the caller thread.
+ */
+internal interface SynchronousReadInputStream
 
 private class BufferChunk(val bytes: ByteArray, val size: Int)
 
@@ -45,13 +52,16 @@ fun InputStream.copyTo(
     outputStream: OutputStream,
     intervalMillis: Long,
     listener: ((Long) -> Unit)?
-) {
-    val firstBuffer = ByteArray(BUFFER_SIZE)
+): Long {
+    val initialBuffer = ByteArray(INITIAL_BUFFER_SIZE)
     var lastProgressMillis = System.currentTimeMillis()
     var copiedSize = 0L
+    var totalCopiedSize = 0L
 
     fun recordWritten(size: Int) {
-        copiedSize += size.toLong()
+        val delta = size.toLong()
+        copiedSize += delta
+        totalCopiedSize += delta
         throwIfInterrupted()
         val currentTimeMillis = System.currentTimeMillis()
         if (listener != null && currentTimeMillis >= lastProgressMillis + intervalMillis) {
@@ -61,26 +71,50 @@ fun InputStream.copyTo(
         }
     }
 
-    val firstRead = read(firstBuffer)
+    val firstRead = read(initialBuffer)
     if (firstRead == -1) {
         listener?.invoke(0)
-        return
+        return 0L
     }
-    outputStream.write(firstBuffer, 0, firstRead)
+    outputStream.write(initialBuffer, 0, firstRead)
     recordWritten(firstRead)
 
-    val secondRead = read(firstBuffer)
+    val secondRead = read(initialBuffer)
     if (secondRead == -1) {
         listener?.invoke(copiedSize)
-        return
+        return totalCopiedSize
+    }
+    outputStream.write(initialBuffer, 0, secondRead)
+    recordWritten(secondRead)
+
+    // Stream has more than two initial chunks; promote to a large buffer for throughput.
+    val firstLargeBuffer = ByteArray(BUFFER_SIZE)
+    if (this is SynchronousReadInputStream) {
+        while (true) {
+            val readSize = read(firstLargeBuffer)
+            if (readSize == -1) {
+                break
+            }
+            outputStream.write(firstLargeBuffer, 0, readSize)
+            recordWritten(readSize)
+        }
+        listener?.invoke(copiedSize)
+        return totalCopiedSize
     }
 
-    // Stream has multiple chunks: overlap subsequent source reads with destination writes.
+    val thirdRead = read(firstLargeBuffer)
+    if (thirdRead == -1) {
+        listener?.invoke(copiedSize)
+        return totalCopiedSize
+    }
+
+    // Stream is large enough to benefit from overlapping source reads with destination writes.
     val emptyQueue = ArrayBlockingQueue<ByteArray>(2)
     val filledQueue = ArrayBlockingQueue<BufferChunk>(2)
     emptyQueue.put(ByteArray(BUFFER_SIZE))
     val cancelled = AtomicBoolean(false)
     val readError = AtomicReference<Throwable?>(null)
+    val readerDone = CountDownLatch(1)
 
     val readerFuture = try {
         copyReaderExecutor.submit {
@@ -112,6 +146,8 @@ fun InputStream.copyTo(
                         filledQueue.offer(EOF_CHUNK)
                     }
                 }
+            } finally {
+                readerDone.countDown()
             }
         }
     } catch (e: RejectedExecutionException) {
@@ -120,25 +156,25 @@ fun InputStream.copyTo(
 
     if (readerFuture == null) {
         // Fallback to synchronous loop if reader pool is saturated.
-        outputStream.write(firstBuffer, 0, secondRead)
-        recordWritten(secondRead)
+        outputStream.write(firstLargeBuffer, 0, thirdRead)
+        recordWritten(thirdRead)
         while (true) {
-            val readSize = read(firstBuffer)
+            val readSize = read(firstLargeBuffer)
             if (readSize == -1) {
                 break
             }
-            outputStream.write(firstBuffer, 0, readSize)
+            outputStream.write(firstLargeBuffer, 0, readSize)
             recordWritten(readSize)
         }
         listener?.invoke(copiedSize)
-        return
+        return totalCopiedSize
     }
 
     var eofReached = false
     try {
-        outputStream.write(firstBuffer, 0, secondRead)
-        recordWritten(secondRead)
-        emptyQueue.put(firstBuffer)
+        outputStream.write(firstLargeBuffer, 0, thirdRead)
+        recordWritten(thirdRead)
+        emptyQueue.put(firstLargeBuffer)
 
         while (true) {
             val chunk = try {
@@ -163,6 +199,7 @@ fun InputStream.copyTo(
             }
         }
         listener?.invoke(copiedSize)
+        return totalCopiedSize
     } finally {
         cancelled.set(true)
         filledQueue.clear()
@@ -170,21 +207,50 @@ fun InputStream.copyTo(
             readerFuture.cancel(true)
             // Offer a spare buffer in case the reader was waiting on emptyQueue before seeing cancel.
             emptyQueue.offer(ByteArray(0))
-            try {
-                readerFuture.get(50, TimeUnit.MILLISECONDS)
-            } catch (ignored: Exception) {
-                // Caller's InputStream.close() will unblock any non-interruptible native read.
-            }
+            awaitLatchUninterruptibly(readerDone, READER_EXIT_WAIT_MILLIS)
         } else {
-            try {
-                readerFuture.get()
-            } catch (ignored: Exception) {
-            }
+            awaitLatchUninterruptibly(readerDone, Long.MAX_VALUE)
         }
     }
 }
 
+private fun awaitLatchUninterruptibly(latch: CountDownLatch, timeoutMillis: Long) {
+    var interrupted = false
+    try {
+        if (timeoutMillis == Long.MAX_VALUE) {
+            while (true) {
+                try {
+                    latch.await()
+                    return
+                } catch (e: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        } else {
+            val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis)
+            while (true) {
+                val remainingNanos = deadlineNanos - System.nanoTime()
+                if (remainingNanos <= 0L) {
+                    return
+                }
+                try {
+                    latch.await(remainingNanos, TimeUnit.NANOSECONDS)
+                    return
+                } catch (e: InterruptedException) {
+                    interrupted = true
+                }
+            }
+        }
+    } finally {
+        if (interrupted) {
+            Thread.currentThread().interrupt()
+        }
+    }
+}
+
+private const val INITIAL_BUFFER_SIZE = 16 * 1024
 private const val BUFFER_SIZE = 512 * 1024
+private const val READER_EXIT_WAIT_MILLIS = 500L
 
 @Throws(IOException::class)
 fun InputStream.skipFully(count: Long) {

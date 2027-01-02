@@ -5,8 +5,8 @@
 
 package me.zhanghai.android.files.provider.sftp.client
 
-import me.zhanghai.android.files.provider.common.AbortableOutputStream
 import me.zhanghai.android.files.provider.common.LocalWatchService
+import me.zhanghai.android.files.provider.common.TrackedUploadOutputStream
 import me.zhanghai.android.files.util.closeSafe
 import me.zhanghai.android.files.util.findCauseByClass
 import net.schmizz.concurrent.Promise
@@ -217,16 +217,28 @@ internal class SftpPipelinedOutputStream(
     maxWriteLength: Int,
     initialOffset: Long,
     private val onTransportError: (IOException) -> Unit
-) : OutputStream(), AbortableOutputStream {
+) : OutputStream(), TrackedUploadOutputStream {
+    private class PendingWrite(
+        val fileOffset: Long,
+        val length: Long,
+        val promise: Promise<Response, SFTPException>
+    )
+
     private val engine = RemoteFileAccessor.getRequester(file)
     private val chunkSize = maxWriteLength.coerceAtLeast(MIN_CHUNK_SIZE)
-    private val inFlight = ArrayDeque<Promise<Response, SFTPException>>(MAX_IN_FLIGHT_REQUESTS)
+    private val inFlight = ArrayDeque<PendingWrite>(MAX_IN_FLIGHT_REQUESTS)
     private val chunkBuffer = ByteArray(chunkSize)
     private var chunkBuffered = 0
     private var writeOffset = initialOffset
     private var closed = false
     @Volatile
     private var aborted = false
+    @Volatile
+    override var verifiedContiguousOffset: Long = initialOffset
+        private set
+    @Volatile
+    override var hasUncertainWrites: Boolean = false
+        private set
     private val singleByte = ByteArray(1)
 
     @Throws(IOException::class)
@@ -271,29 +283,34 @@ internal class SftpPipelinedOutputStream(
     @Throws(IOException::class)
     private fun submitWrite(data: ByteArray, off: Int, len: Int) {
         if (Thread.interrupted()) {
+            hasUncertainWrites = true
             throw InterruptedIOException()
         }
         while (inFlight.size >= MAX_IN_FLIGHT_REQUESTS) {
             awaitOldestWrite()
         }
+        val fileOffset = writeOffset
         val promise = try {
-            RemoteFileAccessor.asyncWrite(file, writeOffset, data, off, len)
+            RemoteFileAccessor.asyncWrite(file, fileOffset, data, off, len)
         } catch (e: IOException) {
+            hasUncertainWrites = true
             handleIoException(e)
         }
-        inFlight.addLast(promise)
-        writeOffset += len
+        inFlight.addLast(PendingWrite(fileOffset, len.toLong(), promise))
+        writeOffset = fileOffset + len
     }
 
     @Throws(IOException::class)
     private fun awaitOldestWrite() {
-        val promise = inFlight.removeFirst()
+        val pending = inFlight.removeFirst()
         try {
-            promise.retrieve(engine.timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            pending.promise.retrieve(engine.timeoutMs.toLong(), TimeUnit.MILLISECONDS)
                 .ensureStatusPacketIsOK()
         } catch (e: IOException) {
+            hasUncertainWrites = true
             handleIoException(e)
         }
+        verifiedContiguousOffset = pending.fileOffset + pending.length
     }
 
     @Throws(IOException::class)
@@ -311,6 +328,9 @@ internal class SftpPipelinedOutputStream(
     }
 
     override fun abort() {
+        if (inFlight.isNotEmpty()) {
+            hasUncertainWrites = true
+        }
         aborted = true
         if (closed) {
             return

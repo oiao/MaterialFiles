@@ -10,6 +10,7 @@ import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.time.Instant
@@ -133,8 +134,9 @@ class ReadArchive : Closeable {
     }
 
     private fun IOException.toArchiveException(message: String): ArchiveException =
-        when (this) {
-            is InterruptedIOException -> ArchiveException(OsConstants.EINTR, message, this)
+        when {
+            this is InterruptedIOException && this !is SocketTimeoutException ->
+                ArchiveException(OsConstants.EINTR, message, this)
             else -> ArchiveException(Archive.ERRNO_FATAL, message, this)
         }
 

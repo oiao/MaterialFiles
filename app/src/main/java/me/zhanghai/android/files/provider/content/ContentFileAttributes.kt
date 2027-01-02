@@ -19,13 +19,19 @@ internal class ContentFileAttributes(
     override val lastModifiedTime: @WriteWith<FileTimeParceler> FileTime,
     override val mimeType: String?,
     override val size: Long,
-    override val fileKey: Parcelable
+    override val fileKey: Parcelable,
+    override val sizeKnown: Boolean = true
 ) : AbstractContentProviderFileAttributes() {
     companion object {
-        fun from(mimeType: String?, size: Long, uri: Uri): ContentFileAttributes {
+        fun from(
+            mimeType: String?,
+            size: Long,
+            uri: Uri,
+            isSizeKnown: Boolean = true
+        ): ContentFileAttributes {
             val lastModifiedTime = FileTime::class.EPOCH
             val fileKey = uri
-            return ContentFileAttributes(lastModifiedTime, mimeType, size, fileKey)
+            return ContentFileAttributes(lastModifiedTime, mimeType, size, fileKey, isSizeKnown)
         }
     }
 }

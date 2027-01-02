@@ -513,6 +513,35 @@ object Client {
         private val client: FTPClient
     ) : DelegateInputStream(inputStream) {
         private val closed = AtomicBoolean(false)
+        @Volatile
+        private var eofReached = false
+
+        @Throws(IOException::class)
+        override fun read(): Int {
+            val result = super.read()
+            if (result == -1) {
+                eofReached = true
+            }
+            return result
+        }
+
+        @Throws(IOException::class)
+        override fun read(b: ByteArray): Int {
+            val result = super.read(b)
+            if (result == -1) {
+                eofReached = true
+            }
+            return result
+        }
+
+        @Throws(IOException::class)
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val result = super.read(b, off, len)
+            if (result == -1) {
+                eofReached = true
+            }
+            return result
+        }
 
         @Throws(IOException::class)
         override fun close() {
@@ -525,10 +554,14 @@ object Client {
                 if (Thread.currentThread().isInterrupted) {
                     broken = true
                 } else if (!client.completePendingCommand()) {
-                    // We may close the input stream before the file is fully read (may happen when
-                    // decoding images) and it will result in an error reported here, but that's
-                    // totally fine.
-                    client.createNegativeReplyCodeException().printStackTrace()
+                    broken = true
+                    val replyException = client.createNegativeReplyCodeException()
+                    if (eofReached) {
+                        throw replyException
+                    }
+                    // Stream was closed before reaching EOF (e.g. image header decoding); tolerate
+                    // the negative reply while still discarding the client so the pool stays clean.
+                    replyException.printStackTrace()
                 }
             } catch (e: IOException) {
                 broken = true

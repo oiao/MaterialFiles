@@ -89,13 +89,19 @@ class FileJobService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
             super.onTimeout(startId, fgsType)
         }
-        pendingJobs.clear()
+        val cancelledJobs = mutableListOf<FileJob>()
+        while (pendingJobs.isNotEmpty()) {
+            cancelledJobs += pendingJobs.removeFirstCompat()
+        }
         synchronized(runningJobs) {
             while (runningJobs.isNotEmpty()) {
-                runningJobs.removeFirst().value.cancel(true)
+                val (job, future) = runningJobs.removeFirst()
+                future.cancel(true)
+                cancelledJobs += job
             }
             updateWakeWifiLockLocked()
         }
+        cancelledJobs.forEach { it.notifyCancelledBeforeStart() }
         notificationManager.cancel(FOREGROUND_PLACEHOLDER_NOTIFICATION_ID)
         stopSelf(startId)
         stopSelf()
@@ -146,11 +152,16 @@ class FileJobService : Service() {
     }
 
     private fun cancelJob(id: Int) {
+        var cancelledJob: FileJob? = null
         val isIdle = synchronized(runningJobs) {
-            runningJobs.removeFirst { it.key.id == id }?.value?.cancel(true)
+            runningJobs.removeFirst { it.key.id == id }?.let { (job, future) ->
+                future.cancel(true)
+                cancelledJob = job
+            }
             updateWakeWifiLockLocked()
             runningJobs.isEmpty()
         }
+        cancelledJob?.notifyCancelledBeforeStart()
         if (isIdle) {
             stopIfIdle()
         }
@@ -163,12 +174,16 @@ class FileJobService : Service() {
             instance = null
         }
 
+        val cancelledJobs = mutableListOf<FileJob>()
         synchronized(runningJobs) {
             while (runningJobs.isNotEmpty()) {
-                runningJobs.removeFirst().value.cancel(true)
+                val (job, future) = runningJobs.removeFirst()
+                future.cancel(true)
+                cancelledJobs += job
             }
             updateWakeWifiLockLocked()
         }
+        cancelledJobs.forEach { it.notifyCancelledBeforeStart() }
         notificationManager.cancel(FOREGROUND_PLACEHOLDER_NOTIFICATION_ID)
         executorService.shutdownNow()
     }
@@ -289,7 +304,7 @@ class FileJobService : Service() {
 
         @MainThread
         fun cancelJob(id: Int) {
-            pendingJobs.removeFirst { it.id == id }
+            pendingJobs.removeFirst { it.id == id }?.notifyCancelledBeforeStart()
             instance?.cancelJob(id)
         }
     }

@@ -12,6 +12,8 @@ abstract class AbstractContentProviderFileAttributes : ContentProviderFileAttrib
     protected abstract val lastModifiedTime: FileTime
     protected abstract val mimeType: String?
     protected abstract val size: Long
+    protected open val sizeKnown: Boolean
+        get() = true
     protected abstract val fileKey: Parcelable
 
     override fun lastModifiedTime(): FileTime = lastModifiedTime
@@ -19,6 +21,8 @@ abstract class AbstractContentProviderFileAttributes : ContentProviderFileAttrib
     override fun mimeType(): String? = mimeType
 
     override fun size(): Long = size
+
+    override fun isSizeKnown(): Boolean = sizeKnown
 
     override fun fileKey(): Parcelable = fileKey
 }

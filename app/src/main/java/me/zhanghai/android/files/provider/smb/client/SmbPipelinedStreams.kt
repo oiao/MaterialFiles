@@ -12,7 +12,7 @@ import com.hierynomus.smbj.common.SMBRuntimeException
 import com.hierynomus.smbj.share.File
 import com.hierynomus.smbj.share.FileAccessor
 import com.hierynomus.smbj.share.ShareAccessor
-import me.zhanghai.android.files.provider.common.AbortableOutputStream
+import me.zhanghai.android.files.provider.common.TrackedUploadOutputStream
 import me.zhanghai.android.files.util.closeSafe
 import me.zhanghai.android.files.util.findCauseByClass
 import java.io.IOException
@@ -231,7 +231,7 @@ internal class SmbPipelinedOutputStream(
     initialOffset: Long = 0L,
     private val closeFileOnClose: Boolean = true,
     private val onError: ((Throwable) -> Unit)? = null
-) : OutputStream(), AbortableOutputStream {
+) : OutputStream(), TrackedUploadOutputStream {
     private val writeChunkSize = ShareAccessor.getWriteBufferSize(file.diskShare)
         .coerceIn(MIN_CHUNK_SIZE, MAX_CHUNK_SIZE)
     private val maxInFlight = (TARGET_PIPELINE_BYTES / writeChunkSize)
@@ -243,11 +243,20 @@ internal class SmbPipelinedOutputStream(
     private var stagingLength = 0
     private var nextWriteOffset = initialOffset
 
+    @Volatile
+    override var verifiedContiguousOffset: Long = initialOffset
+        private set
+
+    @Volatile
+    override var hasUncertainWrites: Boolean = false
+        private set
+
     private val pending = ArrayDeque<PendingWrite>(maxInFlight)
     private val aborted = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
 
     private class PendingWrite(
+        val fileOffset: Long,
         val expectedBytes: Long,
         val future: Future<Long>
     )
@@ -307,6 +316,9 @@ internal class SmbPipelinedOutputStream(
     }
 
     override fun abort() {
+        if (pending.isNotEmpty()) {
+            hasUncertainWrites = true
+        }
         aborted.set(true)
         pending.clear()
         stagingLength = 0
@@ -376,11 +388,12 @@ internal class SmbPipelinedOutputStream(
         val future = try {
             file.writeAsync(buffer, fileOffset, offset, length)
         } catch (e: SMBRuntimeException) {
+            hasUncertainWrites = true
             onError?.invoke(e)
             throw e.toWriteIOException()
         }
         nextWriteOffset = fileOffset + length
-        pending.addLast(PendingWrite(length.toLong(), future))
+        pending.addLast(PendingWrite(fileOffset, length.toLong(), future))
     }
 
     @Throws(IOException::class)
@@ -393,6 +406,7 @@ internal class SmbPipelinedOutputStream(
     @Throws(IOException::class)
     private fun awaitOldestWrite() {
         if (Thread.interrupted()) {
+            hasUncertainWrites = true
             aborted.set(true)
             throw InterruptedIOException()
         }
@@ -400,26 +414,32 @@ internal class SmbPipelinedOutputStream(
         val bytesWritten = try {
             request.future.get(writeTimeoutMillis, TimeUnit.MILLISECONDS)
         } catch (e: TimeoutException) {
+            hasUncertainWrites = true
             val ioException = IOException("SMB write timed out", e)
             onError?.invoke(ioException)
             throw ioException
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
+            hasUncertainWrites = true
             aborted.set(true)
             throw InterruptedIOException().apply { initCause(e) }
         } catch (e: ExecutionException) {
+            hasUncertainWrites = true
             val cause = e.cause ?: e
             onError?.invoke(cause)
             throw cause.toWriteIOException()
         } catch (e: SMBRuntimeException) {
+            hasUncertainWrites = true
             onError?.invoke(e)
             throw e.toWriteIOException()
         }
         if (bytesWritten != request.expectedBytes) {
+            hasUncertainWrites = true
             throw IOException(
                 "Short SMB write: wrote $bytesWritten bytes, expected ${request.expectedBytes}"
             )
         }
+        verifiedContiguousOffset = request.fileOffset + bytesWritten
     }
 }
 

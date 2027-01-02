@@ -15,6 +15,7 @@ import java8.nio.file.Path
 import java8.nio.file.attribute.BasicFileAttributes
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 
 object WalkFileTreeSearchable {
     @Throws(IOException::class)
@@ -48,7 +49,7 @@ object WalkFileTreeSearchable {
 
             @Throws(InterruptedIOException::class)
             override fun visitFileFailed(file: Path, exception: IOException): FileVisitResult {
-                if (exception is InterruptedIOException) {
+                if (exception is InterruptedIOException && exception !is SocketTimeoutException) {
                     throw exception
                 }
                 exception.printStackTrace()
@@ -62,7 +63,7 @@ object WalkFileTreeSearchable {
                 directory: Path,
                 exception: IOException?
             ): FileVisitResult {
-                if (exception is InterruptedIOException) {
+                if (exception is InterruptedIOException && exception !is SocketTimeoutException) {
                     throw exception
                 }
                 exception?.printStackTrace()

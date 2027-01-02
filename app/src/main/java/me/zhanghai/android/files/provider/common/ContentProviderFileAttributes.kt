@@ -25,5 +25,14 @@ interface ContentProviderFileAttributes : BasicFileAttributes {
 
     override fun isOther(): Boolean = false
 
+    fun isSizeKnown(): Boolean = true
+
     override fun fileKey(): Parcelable
+}
+
+fun BasicFileAttributes.knownSizeOrMinusOne(): Long {
+    if (this is ContentProviderFileAttributes && !isSizeKnown()) {
+        return -1L
+    }
+    return size().takeIf { it >= 0L } ?: -1L
 }

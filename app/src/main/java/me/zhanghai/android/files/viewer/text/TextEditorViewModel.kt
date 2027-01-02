@@ -24,7 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import me.zhanghai.android.files.filejob.FileJobService
-import me.zhanghai.android.files.provider.common.readAllBytes
+import me.zhanghai.android.files.provider.common.newInputStream
 import me.zhanghai.android.files.provider.common.size
 import me.zhanghai.android.files.util.ActionState
 import me.zhanghai.android.files.util.DataState
@@ -32,7 +32,9 @@ import me.zhanghai.android.files.util.isFinished
 import me.zhanghai.android.files.util.isReady
 import me.zhanghai.android.files.util.toError
 import me.zhanghai.android.files.util.toLoading
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.nio.charset.StandardCharsets
 
 class TextEditorViewModel(file: Path) : ViewModel() {
@@ -80,7 +82,7 @@ class TextEditorViewModel(file: Path) : ViewModel() {
                 if (size > MAX_FILE_SIZE) {
                     throw IOException("File size $size is too large")
                 }
-                file.readAllBytes()
+                file.newInputStream().use { readBytesUpTo(it, MAX_FILE_SIZE) }
             }
             currentCoroutineContext().ensureActive()
             _bytesState.value = DataState.Success(bytes)
@@ -124,6 +126,16 @@ class TextEditorViewModel(file: Path) : ViewModel() {
     }
 
     val isTextChanged = MutableStateFlow(false)
+    private var editRevision = 0L
+
+    fun onTextEdited() {
+        editRevision += 1L
+        isTextChanged.value = true
+    }
+
+    fun markTextClean() {
+        isTextChanged.value = false
+    }
 
     private val _writeFileState =
         MutableStateFlow<ActionState<Pair<Path, String>, Unit>>(ActionState.Ready())
@@ -132,6 +144,7 @@ class TextEditorViewModel(file: Path) : ViewModel() {
     fun writeFile(path: Path, text: String, context: Context) {
         viewModelScope.launch {
             check(_writeFileState.value.isReady)
+            val revisionAtSaveStart = editRevision
             val argument = path to text
             _writeFileState.value = ActionState.Running(argument)
             val bytes = withContext(Dispatchers.Default) {
@@ -141,6 +154,9 @@ class TextEditorViewModel(file: Path) : ViewModel() {
                 if (successful) {
                     loadJob?.cancel()?.also { loadJob = null }
                     reloadJob?.cancel()?.also { reloadJob = null }
+                    if (editRevision == revisionAtSaveStart) {
+                        isTextChanged.value = false
+                    }
                     _bytesState.value = DataState.Success(bytes)
                 }
                 _writeFileState.value = if (successful) {
@@ -175,5 +191,25 @@ class TextEditorViewModel(file: Path) : ViewModel() {
 
     companion object {
         private const val MAX_FILE_SIZE = 1024 * 1024.toLong()
+
+        @Throws(IOException::class)
+        internal fun readBytesUpTo(inputStream: InputStream, maxSize: Long): ByteArray {
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var totalRead = 0L
+            while (true) {
+                val maxToRead = minOf(buffer.size.toLong(), maxSize - totalRead + 1).toInt()
+                val count = inputStream.read(buffer, 0, maxToRead)
+                if (count < 0) {
+                    break
+                }
+                totalRead += count
+                if (totalRead > maxSize) {
+                    throw IOException("File size exceeds maximum limit of $maxSize bytes")
+                }
+                output.write(buffer, 0, count)
+            }
+            return output.toByteArray()
+        }
     }
 }

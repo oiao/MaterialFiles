@@ -73,6 +73,55 @@ class AbstractFileByteChannelTest {
     }
 
     @Test
+    fun writeInvalidatesPrefetchedReadBuffer() {
+        val channel = InMemoryFileByteChannel("abcdefghij".toByteArray())
+        channel.use { ch ->
+            // Initial small read triggers readahead buffering of the rest of the file.
+            val first = ByteBuffer.allocate(2)
+            assertEquals(2, ch.read(first))
+            assertArrayEquals("ab".toByteArray(), first.array())
+
+            // Overwrite bytes that were already prefetched into the read buffer.
+            ch.position(4L)
+            assertEquals(4, ch.write(ByteBuffer.wrap("WXYZ".toByteArray())))
+
+            // Re-reading that region must return the written bytes, not stale cached data.
+            ch.position(4L)
+            val reread = ByteBuffer.allocate(4)
+            assertEquals(4, ch.read(reread))
+            assertArrayEquals("WXYZ".toByteArray(), reread.array())
+        }
+    }
+
+    @Test
+    fun truncateInvalidatesPrefetchedReadBuffer() {
+        val channel = InMemoryFileByteChannel("0123456789".toByteArray())
+        channel.use { ch ->
+            val first = ByteBuffer.allocate(2)
+            assertEquals(2, ch.read(first))
+            assertArrayEquals("01".toByteArray(), first.array())
+
+            ch.truncate(4L)
+            ch.position(2L)
+            val tail = ByteBuffer.allocate(8)
+            assertEquals(2, ch.read(tail))
+            assertArrayEquals("23".toByteArray(), tail.array().copyOf(2))
+            assertEquals(-1, ch.read(ByteBuffer.allocate(4)))
+        }
+    }
+
+    @Test
+    fun negativePositionThrowsIllegalArgumentException() {
+        val channel = InMemoryFileByteChannel("abc".toByteArray())
+        channel.use { ch ->
+            assertThrows(IllegalArgumentException::class.java) {
+                ch.position(-1L)
+            }
+            assertEquals(0L, ch.position())
+        }
+    }
+
+    @Test
     fun readTimeoutThrowsPlainIoExceptionInsteadOfAssertionError() {
         val timeoutFuture = object : Future<ByteBuffer> {
             override fun cancel(mayInterruptIfRunning: Boolean): Boolean = true
