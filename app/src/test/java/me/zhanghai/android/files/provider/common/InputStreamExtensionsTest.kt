@@ -79,6 +79,50 @@ class InputStreamExtensionsTest {
     }
 
     @Test
+    fun copyToPreservesSynchronousReadThroughDelegateWrappers() {
+        val callerThread = Thread.currentThread()
+        val payload = ByteArray(1536 * 1024) { (it * 23).toByte() }
+        val readOnDifferentThread = AtomicBoolean(false)
+        val syncStream = object : ByteArrayInputStream(payload), SynchronousReadInputStream {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (Thread.currentThread() !== callerThread) {
+                    readOnDifferentThread.set(true)
+                }
+                return super.read(b, off, len)
+            }
+        }
+        // Mirror Path.newInputStream() wrapping an ArchiveExceptionInputStream in DelegateInputStream.
+        val wrapped = object : DelegateInputStream(object : DelegateInputStream(syncStream) {}) {}
+        val output = ByteArrayOutputStream(payload.size)
+        val copied = wrapped.copyTo(output, 100L, null)
+        assertEquals(payload.size.toLong(), copied)
+        assertArrayEquals(payload, output.toByteArray())
+        assertFalse(readOnDifferentThread.get())
+    }
+
+    @Test
+    fun copyToKeepsMediumPayloadsSingleThreadedAndExact() {
+        val callerThread = Thread.currentThread()
+        for (size in intArrayOf(17 * 1024, 32 * 1024, 64 * 1024, 100 * 1024, 512 * 1024)) {
+            val payload = ByteArray(size) { (it * 19 + 3).toByte() }
+            val readOnDifferentThread = AtomicBoolean(false)
+            val stream = object : ByteArrayInputStream(payload) {
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (Thread.currentThread() !== callerThread) {
+                        readOnDifferentThread.set(true)
+                    }
+                    return super.read(b, off, len)
+                }
+            }
+            val output = ByteArrayOutputStream(size)
+            val copied = stream.copyTo(output, 100L, null)
+            assertEquals(size.toLong(), copied)
+            assertArrayEquals(payload, output.toByteArray())
+            assertFalse("Payload $size should not spawn background reader", readOnDifferentThread.get())
+        }
+    }
+
+    @Test
     fun copyToWaitsForBackgroundReaderExitOnWriterFailure() {
         val readerInProgress = AtomicBoolean(false)
         val source = object : InputStream() {

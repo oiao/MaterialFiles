@@ -5,14 +5,18 @@ import java8.nio.file.FileSystemException
 import me.zhanghai.android.files.provider.ftp.toFileSystemExceptionForFtp
 import me.zhanghai.android.files.provider.webdav.toFileSystemException
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.nio.file.Files
 
 class WebDavUploaderHelpersTest {
     @Test
@@ -74,11 +78,77 @@ class WebDavUploaderHelpersTest {
     fun isOverwriteConflictOnlyMatches409And412() {
         assertTrue(WebDavUploader.isOverwriteConflict(HttpException(409, "Conflict")))
         assertTrue(WebDavUploader.isOverwriteConflict(HttpException(412, "Precondition Failed")))
+        assertFalse(WebDavUploader.isOverwriteConflict(HttpException(405, "Method Not Allowed")))
         assertFalse(WebDavUploader.isOverwriteConflict(HttpException(404, "Not Found")))
         assertFalse(WebDavUploader.isOverwriteConflict(HttpException(500, "Internal Server Error")))
         assertFalse(
             WebDavUploader.isOverwriteConflict(DavIOException(SocketTimeoutException("timeout")))
         )
+    }
+
+    @Test
+    fun resolveUnknownSizeStreamHandlesEmptySmallAndSpoolPayloads() {
+        val tempDir = Files.createTempDirectory("mf-webdav-spool-test").toFile()
+        try {
+            for (size in intArrayOf(0, 100, 20_000)) {
+                val payload = ByteArray(size) { (it * 7 + 1).toByte() }
+                WebDavUploader.resolveUnknownSizeStream(
+                    openStream = { ByteArrayInputStream(payload) },
+                    cacheDir = tempDir,
+                    minFreeSpaceBytes = 0L
+                ).use { resolved ->
+                    assertEquals(size.toLong(), resolved.size)
+                    val readBack = resolved.openSliceAt(0L).use { it.readBytes() }
+                    assertArrayEquals(payload, readBack)
+                }
+                assertEquals(0, tempDir.listFiles()?.size ?: 0)
+            }
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveUnknownSizeStreamCleansUpTempFileWhenSourceCloseThrows() {
+        val tempDir = Files.createTempDirectory("mf-webdav-leak-test").toFile()
+        try {
+            val payload = ByteArray(20_000) { it.toByte() }
+            val error = assertThrows(IOException::class.java) {
+                WebDavUploader.resolveUnknownSizeStream(
+                    openStream = {
+                        object : ByteArrayInputStream(payload) {
+                            override fun close() {
+                                throw IOException("close failed")
+                            }
+                        }
+                    },
+                    cacheDir = tempDir,
+                    minFreeSpaceBytes = 0L
+                )
+            }
+            assertEquals("close failed", error.message)
+            assertEquals(0, tempDir.listFiles()?.size ?: 0)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun resolveUnknownSizeStreamRejectsInsufficientFreeSpace() {
+        val tempDir = Files.createTempDirectory("mf-webdav-space-test").toFile()
+        try {
+            val payload = ByteArray(20_000) { it.toByte() }
+            assertThrows(IOException::class.java) {
+                WebDavUploader.resolveUnknownSizeStream(
+                    openStream = { ByteArrayInputStream(payload) },
+                    cacheDir = tempDir,
+                    minFreeSpaceBytes = Long.MAX_VALUE
+                )
+            }
+            assertEquals(0, tempDir.listFiles()?.size ?: 0)
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 
     @Test
