@@ -98,6 +98,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
 
@@ -2387,10 +2388,26 @@ class WriteFileJob(
     private val content: ByteArray,
     private val listener: ((Boolean) -> Unit)?
 ) : FileJob() {
+    private val listenerInvoked = AtomicBoolean(false)
+
+    private fun notifyListener(successful: Boolean) {
+        if (listenerInvoked.compareAndSet(false, true)) {
+            listener?.let { mainExecutor.execute { it(successful) } }
+        }
+    }
+
     @Throws(IOException::class)
     override fun run() {
-        val successful = write(file, content)
-        listener?.let { mainExecutor.execute { it(successful) } }
+        var successful = false
+        try {
+            successful = write(file, content)
+        } finally {
+            notifyListener(successful)
+        }
+    }
+
+    override fun onCancelledBeforeStart() {
+        notifyListener(false)
     }
 }
 

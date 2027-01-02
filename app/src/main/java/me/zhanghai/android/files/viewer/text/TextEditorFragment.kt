@@ -122,7 +122,7 @@ class TextEditorFragment : Fragment(), ConfirmReloadDialogFragment.Listener,
             if (viewModel.textState.value !is DataState.Success) {
                 return@doAfterTextChanged
             }
-            viewModel.isTextChanged.value = true
+            viewModel.onTextEdited()
         }
 
         // TODO: Request storage permission if not granted.
@@ -192,6 +192,7 @@ class TextEditorFragment : Fragment(), ConfirmReloadDialogFragment.Listener,
 
     private fun onTextStateChanged(state: DataState<String>) {
         updateTitle()
+        updateSaveMenuItem()
         when (state) {
             is DataState.Loading -> {
                 binding.progress.fadeInUnsafe()
@@ -225,7 +226,7 @@ class TextEditorFragment : Fragment(), ConfirmReloadDialogFragment.Listener,
             binding.textEdit.setText(text)
             isSettingText = false
         }
-        viewModel.isTextChanged.value = false
+        viewModel.markTextClean()
     }
 
     private fun onIsTextChangedChanged(changed: Boolean) {
@@ -253,11 +254,15 @@ class TextEditorFragment : Fragment(), ConfirmReloadDialogFragment.Listener,
     }
 
     override fun reload() {
-        viewModel.isTextChanged.value = false
+        viewModel.markTextClean()
         viewModel.reload()
     }
 
     private fun save() {
+        if (viewModel.textState.value !is DataState.Success
+            || !viewModel.writeFileState.value.isReady) {
+            return
+        }
         val text = binding.textEdit.text.toString()
         viewModel.writeFile(argsFile, text, requireContext())
     }
@@ -268,7 +273,6 @@ class TextEditorFragment : Fragment(), ConfirmReloadDialogFragment.Listener,
             is ActionState.Success -> {
                 showToast(R.string.text_editor_save_success)
                 viewModel.finishWritingFile()
-                viewModel.isTextChanged.value = false
             }
             // The error will be toasted by service so we should never show it in UI.
             is ActionState.Error -> viewModel.finishWritingFile()
@@ -279,7 +283,8 @@ class TextEditorFragment : Fragment(), ConfirmReloadDialogFragment.Listener,
         if (!this::menuBinding.isInitialized) {
             return
         }
-        menuBinding.saveItem.isEnabled = viewModel.writeFileState.value.isReady
+        menuBinding.saveItem.isEnabled = viewModel.textState.value is DataState.Success
+            && viewModel.writeFileState.value.isReady
     }
 
     @Parcelize

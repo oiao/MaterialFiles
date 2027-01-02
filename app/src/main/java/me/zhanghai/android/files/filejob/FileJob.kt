@@ -9,6 +9,7 @@ import me.zhanghai.android.files.util.showToast
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 abstract class FileJob {
@@ -17,7 +18,12 @@ abstract class FileJob {
     internal lateinit var service: FileJobService
         private set
 
+    private val started = AtomicBoolean(false)
+
     fun runOn(service: FileJobService) {
+        if (!started.compareAndSet(false, true)) {
+            return
+        }
         this.service = service
         try {
             run()
@@ -37,6 +43,14 @@ abstract class FileJob {
             service.notificationManager.cancel(id)
         }
     }
+
+    internal fun notifyCancelledBeforeStart() {
+        if (started.compareAndSet(false, true)) {
+            onCancelledBeforeStart()
+        }
+    }
+
+    protected open fun onCancelledBeforeStart() {}
 
     @Throws(IOException::class)
     protected abstract fun run()
