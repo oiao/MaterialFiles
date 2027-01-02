@@ -21,7 +21,7 @@ internal class DocumentFileAttributes(
     override val size: Long,
     override val fileKey: Parcelable,
     private val flags: Int,
-    override val isSizeKnown: Boolean = true
+    override val sizeKnown: Boolean = true
 ) : AbstractContentProviderFileAttributes() {
     fun flags(): Int = flags
 

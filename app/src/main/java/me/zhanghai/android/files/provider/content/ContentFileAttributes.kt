@@ -20,7 +20,7 @@ internal class ContentFileAttributes(
     override val mimeType: String?,
     override val size: Long,
     override val fileKey: Parcelable,
-    override val isSizeKnown: Boolean = true
+    override val sizeKnown: Boolean = true
 ) : AbstractContentProviderFileAttributes() {
     companion object {
         fun from(
