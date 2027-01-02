@@ -1,11 +1,18 @@
 package me.zhanghai.android.files.provider.webdav.client
 
+import at.bitfire.dav4jvm.exception.HttpException
+import java8.nio.file.FileSystemException
+import me.zhanghai.android.files.provider.ftp.toFileSystemExceptionForFtp
+import me.zhanghai.android.files.provider.webdav.toFileSystemException
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.InterruptedIOException
+import java.net.SocketTimeoutException
 
 class WebDavUploaderHelpersTest {
     @Test
@@ -61,5 +68,37 @@ class WebDavUploaderHelpersTest {
         assertThrows(IllegalArgumentException::class.java) {
             WebDavUploader.formatNextcloudChunkName(10_001)
         }
+    }
+
+    @Test
+    fun isOverwriteConflictOnlyMatches409And412() {
+        assertTrue(WebDavUploader.isOverwriteConflict(HttpException(409, "Conflict")))
+        assertTrue(WebDavUploader.isOverwriteConflict(HttpException(412, "Precondition Failed")))
+        assertFalse(WebDavUploader.isOverwriteConflict(HttpException(404, "Not Found")))
+        assertFalse(WebDavUploader.isOverwriteConflict(HttpException(500, "Internal Server Error")))
+        assertFalse(
+            WebDavUploader.isOverwriteConflict(DavIOException(SocketTimeoutException("timeout")))
+        )
+    }
+
+    @Test
+    fun socketTimeoutExceptionIsNotTreatedAsCancellationByWebDavOrFtpMappers() {
+        val davTimeout = DavIOException(SocketTimeoutException("read timed out"))
+            .toFileSystemException("/remote/file.bin")
+        assertTrue(davTimeout is FileSystemException)
+        assertFalse(davTimeout is InterruptedIOException)
+
+        val davCancelled = DavIOException(InterruptedIOException("cancelled"))
+            .toFileSystemException("/remote/file.bin")
+        assertTrue(davCancelled is InterruptedIOException)
+
+        val ftpTimeout = SocketTimeoutException("read timed out")
+            .toFileSystemExceptionForFtp("/remote/file.bin")
+        assertTrue(ftpTimeout is FileSystemException)
+        assertFalse(ftpTimeout is InterruptedIOException)
+
+        val ftpCancelled = InterruptedIOException("cancelled")
+            .toFileSystemExceptionForFtp("/remote/file.bin")
+        assertTrue(ftpCancelled is InterruptedIOException)
     }
 }
