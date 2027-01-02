@@ -1,0 +1,5 @@
+- Added full Shizuku support for privileged file access alongside Sui and root.
+- Switched ZIP archive encryption from legacy ZipCrypto to AES-256.
+- Targeted Android 16 (API 36) with specialUse foreground services for file jobs and FTP.
+- Fixed Android/obb root-access detection when install-packages permission is granted.
+- Preserved text editor cursor on save, fixed action-mode focus, and added Android 15-17 SDK labels.
