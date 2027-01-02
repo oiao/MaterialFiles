@@ -57,6 +57,8 @@ import java.util.concurrent.atomic.AtomicReference
 internal object WebDavUploader {
     private const val STREAM_BUFFER_SIZE = 256 * 1024
     private const val UNKNOWN_SIZE_PROBE_BYTES = 16 * 1024
+    internal const val MIN_SPOOL_FREE_SPACE_BYTES = 32L * 1024L * 1024L
+    private const val SPOOL_SPACE_CHECK_INTERVAL_BYTES = 4L * 1024L * 1024L
     private const val PART_UPLOAD_THRESHOLD_BYTES = 256L * 1024L
     internal const val PART_FILE_SUFFIX = ".mfpart"
     private const val PART_TOKEN_LENGTH = 8
@@ -221,55 +223,90 @@ internal object WebDavUploader {
         if (reportedSize > 0L) {
             return ResolvedUploadSource.FromPath(source, reportedSize, openOptions)
         }
-        source.newInputStream(*openOptions).use { inputStream ->
-            val probeBuffer = ByteArray(UNKNOWN_SIZE_PROBE_BYTES)
-            var probeLength = 0
-            var eof = false
-            while (probeLength < probeBuffer.size) {
-                if (Thread.interrupted()) {
-                    throw InterruptedIOException()
-                }
-                val readSize = inputStream.read(
-                    probeBuffer, probeLength, probeBuffer.size - probeLength
-                )
-                if (readSize == -1) {
-                    eof = true
-                    break
-                }
-                probeLength += readSize
-            }
-            if (eof) {
-                val bytes = if (probeLength == probeBuffer.size) {
-                    probeBuffer
-                } else {
-                    probeBuffer.copyOf(probeLength)
-                }
-                return ResolvedUploadSource.FromBytes(bytes)
-            }
-            val tempFile = File.createTempFile("mf-webdav-upload-", ".tmp", application.cacheDir)
+        return resolveUnknownSizeStream(
+            openStream = { source.newInputStream(*openOptions) },
+            cacheDir = application.cacheDir
+        )
+    }
+
+    @Throws(IOException::class)
+    internal fun resolveUnknownSizeStream(
+        openStream: () -> InputStream,
+        cacheDir: File,
+        minFreeSpaceBytes: Long = MIN_SPOOL_FREE_SPACE_BYTES
+    ): ResolvedUploadSource {
+        var tempFile: File? = null
+        try {
             var totalSize = 0L
-            try {
-                FileOutputStream(tempFile).use { outputStream ->
-                    outputStream.write(probeBuffer, 0, probeLength)
-                    totalSize += probeLength.toLong()
-                    val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                    while (true) {
-                        if (Thread.interrupted()) {
-                            throw InterruptedIOException()
+            var smallBytes: ByteArray? = null
+            openStream().use { inputStream ->
+                val probeBuffer = ByteArray(UNKNOWN_SIZE_PROBE_BYTES)
+                var probeLength = 0
+                var eof = false
+                while (probeLength < probeBuffer.size) {
+                    if (Thread.interrupted()) {
+                        throw InterruptedIOException()
+                    }
+                    val readSize = inputStream.read(
+                        probeBuffer, probeLength, probeBuffer.size - probeLength
+                    )
+                    if (readSize == -1) {
+                        eof = true
+                        break
+                    }
+                    probeLength += readSize
+                }
+                if (eof) {
+                    smallBytes = if (probeLength == probeBuffer.size) {
+                        probeBuffer
+                    } else {
+                        probeBuffer.copyOf(probeLength)
+                    }
+                } else {
+                    checkSpoolFreeSpace(cacheDir, minFreeSpaceBytes)
+                    val createdTemp = File.createTempFile("mf-webdav-upload-", ".tmp", cacheDir)
+                    tempFile = createdTemp
+                    var bytesSinceSpaceCheck = 0L
+                    FileOutputStream(createdTemp).use { outputStream ->
+                        outputStream.write(probeBuffer, 0, probeLength)
+                        totalSize += probeLength.toLong()
+                        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                        while (true) {
+                            if (Thread.interrupted()) {
+                                throw InterruptedIOException()
+                            }
+                            val readSize = inputStream.read(buffer)
+                            if (readSize == -1) {
+                                break
+                            }
+                            bytesSinceSpaceCheck += readSize.toLong()
+                            if (bytesSinceSpaceCheck >= SPOOL_SPACE_CHECK_INTERVAL_BYTES) {
+                                checkSpoolFreeSpace(cacheDir, minFreeSpaceBytes)
+                                bytesSinceSpaceCheck = 0L
+                            }
+                            outputStream.write(buffer, 0, readSize)
+                            totalSize += readSize.toLong()
                         }
-                        val readSize = inputStream.read(buffer)
-                        if (readSize == -1) {
-                            break
-                        }
-                        outputStream.write(buffer, 0, readSize)
-                        totalSize += readSize.toLong()
                     }
                 }
-            } catch (t: Throwable) {
-                tempFile.delete()
-                throw t
             }
-            return ResolvedUploadSource.FromTempFile(tempFile, totalSize)
+            return smallBytes?.let { ResolvedUploadSource.FromBytes(it) }
+                ?: ResolvedUploadSource.FromTempFile(tempFile!!, totalSize)
+        } catch (t: Throwable) {
+            tempFile?.delete()
+            throw t
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun checkSpoolFreeSpace(cacheDir: File, minFreeSpaceBytes: Long) {
+        if (minFreeSpaceBytes > 0L && cacheDir.exists()) {
+            val usableSpace = cacheDir.usableSpace
+            if (usableSpace < minFreeSpaceBytes) {
+                throw IOException(
+                    "Insufficient cache space to spool upload ($usableSpace bytes available)"
+                )
+            }
         }
     }
 
@@ -286,7 +323,9 @@ internal object WebDavUploader {
         copyOptions: CopyOptions
     ): Boolean {
         val key = ChunkedUploadKey(source.toUri().toString(), target.toUri().toString())
-        val existingState = resumableChunkedUploads[key]
+        // Claim any parked chunked upload folder exclusively so concurrent identical uploads
+        // never share or delete each other's active upload directory.
+        val existingState = resumableChunkedUploads.remove(key)
         var uploadFolderUrl: HttpUrl? = null
         val existingChunks = mutableMapOf<String, Long>()
 
@@ -299,11 +338,8 @@ internal object WebDavUploader {
                 if (probed != null) {
                     uploadFolderUrl = existingState.uploadFolderUrl
                     existingChunks.putAll(probed)
-                } else {
-                    resumableChunkedUploads.remove(key)
                 }
             } else {
-                resumableChunkedUploads.remove(key)
                 scheduleDeleteUploadFolder(
                     existingState.authority, existingState.uploadFolderUrl,
                     existingState.destinationUrl
@@ -337,11 +373,22 @@ internal object WebDavUploader {
             } catch (e: DavException) {
                 throw e.toFileSystemException(target.toString())
             }
-            if (allowResume) {
-                resumableChunkedUploads[key] = ChunkedUploadState(
-                    target.authority, totalSize, sourceLastModifiedMillis, uploadFolderUrl,
-                    target.url
-                )
+        }
+
+        val uploadState = ChunkedUploadState(
+            target.authority, totalSize, sourceLastModifiedMillis, uploadFolderUrl, target.url
+        )
+
+        fun parkOrDeleteUploadFolder(shouldPark: Boolean) {
+            if (shouldPark) {
+                val displaced = resumableChunkedUploads.put(key, uploadState)
+                if (displaced != null && displaced.uploadFolderUrl != uploadFolderUrl) {
+                    scheduleDeleteUploadFolder(
+                        displaced.authority, displaced.uploadFolderUrl, displaced.destinationUrl
+                    )
+                }
+            } else {
+                scheduleDeleteUploadFolder(target.authority, uploadFolderUrl, target.url)
             }
         }
 
@@ -388,29 +435,25 @@ internal object WebDavUploader {
                 httpClient, dotFileUrl, target.url, totalSize, copyOptions.replaceExisting,
                 lastModifiedSeconds
             )
-            resumableChunkedUploads.remove(key)
             Client.onExternalEntryCreated(target)
             return true
         } catch (e: InterruptedIOException) {
-            if (e !is SocketTimeoutException || !allowResume) {
-                resumableChunkedUploads.remove(key)
-                scheduleDeleteUploadFolder(target.authority, uploadFolderUrl, target.url)
-            }
+            parkOrDeleteUploadFolder(shouldPark = allowResume && e is SocketTimeoutException)
             throw e
         } catch (e: DavException) {
-            val mapped = e.toFileSystemException(target.toString())
-            if ((mapped is InterruptedIOException && mapped !is SocketTimeoutException)
-                || !allowResume
-            ) {
-                resumableChunkedUploads.remove(key)
-                scheduleDeleteUploadFolder(target.authority, uploadFolderUrl, target.url)
+            val isPreconditionConflict = !copyOptions.replaceExisting && isPreconditionFailed(e)
+            val mapped = if (isPreconditionConflict) {
+                FileAlreadyExistsException(target.toString())
+            } else {
+                e.toFileSystemException(target.toString())
             }
+            val isCancelled = mapped is InterruptedIOException && mapped !is SocketTimeoutException
+            parkOrDeleteUploadFolder(
+                shouldPark = allowResume && !isCancelled && !isPreconditionConflict
+            )
             throw mapped
         } catch (e: IOException) {
-            if (!allowResume) {
-                resumableChunkedUploads.remove(key)
-                scheduleDeleteUploadFolder(target.authority, uploadFolderUrl, target.url)
-            }
+            parkOrDeleteUploadFolder(shouldPark = allowResume)
             throw e
         }
     }
@@ -505,14 +548,19 @@ internal object WebDavUploader {
             val uploadedToPart = try {
                 executeRepeatablePut(
                     httpClient, partPath.url, resolvedSource, 0L, size,
-                    verifyEofAfterSlice = true, emptyMap(),
+                    verifyEofAfterSlice = true, mapOf("If-None-Match" to "*"),
                     copyOptions.progressIntervalMillis, createAttemptProgressListener()
                 )
                 true
             } catch (e: HttpException) {
-                if (e.code == HttpURLConnection.HTTP_BAD_REQUEST
+                if (e.code == HttpURLConnection.HTTP_PRECON_FAILED) {
+                    // Do not delete partPath because another writer may own it or the server
+                    // rejected the conditional header; fall back to direct PUT.
+                    false
+                } else if (e.code == HttpURLConnection.HTTP_BAD_REQUEST
                     || e.code == HttpURLConnection.HTTP_FORBIDDEN
                     || e.code == HttpURLConnection.HTTP_BAD_METHOD
+                    || e.code == HttpURLConnection.HTTP_NOT_IMPLEMENTED
                     || e.code == 422
                 ) {
                     // Server may reject hidden dotfiles; fall back to direct PUT to target.
@@ -539,24 +587,33 @@ internal object WebDavUploader {
             }
         }
 
+        val directHeaders = if (!copyOptions.replaceExisting) {
+            mapOf("If-None-Match" to "*")
+        } else {
+            emptyMap()
+        }
         try {
             executeRepeatablePut(
                 httpClient, target.url, resolvedSource, 0L, size,
-                verifyEofAfterSlice = true, emptyMap(),
+                verifyEofAfterSlice = true, directHeaders,
                 copyOptions.progressIntervalMillis, createAttemptProgressListener()
             )
             Client.onExternalEntryCreated(target)
         } catch (e: DavException) {
+            if (!copyOptions.replaceExisting && isPreconditionFailed(e)) {
+                throw FileAlreadyExistsException(target.toString())
+            }
             throw e.toFileSystemException(target.toString())
         }
     }
 
+    private fun isPreconditionFailed(error: DavException): Boolean =
+        error is PreconditionFailedException || (error is HttpException
+            && error.code == HttpURLConnection.HTTP_PRECON_FAILED)
+
     internal fun isOverwriteConflict(error: DavException): Boolean =
-        error is PreconditionFailedException || (error is HttpException && (
-            error.code == HttpURLConnection.HTTP_PRECON_FAILED
-                || error.code == HttpURLConnection.HTTP_BAD_METHOD
-                || error.code == HttpURLConnection.HTTP_CONFLICT
-            ))
+        isPreconditionFailed(error) || (error is HttpException
+            && error.code == HttpURLConnection.HTTP_CONFLICT)
 
     @Throws(IOException::class)
     private fun promotePartFile(
@@ -568,6 +625,9 @@ internal object WebDavUploader {
             try {
                 Client.move(partPath, target, replaceExisting)
             } catch (e: DavException) {
+                if (!replaceExisting && isPreconditionFailed(e)) {
+                    throw FileAlreadyExistsException(target.toString())
+                }
                 val mapped = e.toFileSystemException(partPath.toString(), target.toString())
                 if (!replaceExisting || !isOverwriteConflict(e)) {
                     throw mapped
@@ -671,7 +731,7 @@ internal object WebDavUploader {
         }
     }
 
-    private sealed class ResolvedUploadSource : Closeable {
+    internal sealed class ResolvedUploadSource : Closeable {
         abstract val size: Long
 
         @Throws(IOException::class)
