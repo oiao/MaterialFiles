@@ -17,7 +17,6 @@ import java8.nio.file.StandardOpenOption
 import java8.nio.file.attribute.BasicFileAttributeView
 import java8.nio.file.attribute.BasicFileAttributes
 import java8.nio.file.attribute.FileTime
-import java.io.FilterInputStream
 import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -589,11 +588,19 @@ internal object ForeignCopyMove {
 
     private class InterruptTranslatingInputStream(
         inputStream: InputStream
-    ) : FilterInputStream(inputStream) {
+    ) : DelegateInputStream(inputStream) {
         @Throws(IOException::class)
         override fun read(): Int =
             try {
                 super.read()
+            } catch (e: ClosedByInterruptException) {
+                throw InterruptedIOException().apply { initCause(e) }
+            }
+
+        @Throws(IOException::class)
+        override fun read(b: ByteArray): Int =
+            try {
+                super.read(b)
             } catch (e: ClosedByInterruptException) {
                 throw InterruptedIOException().apply { initCause(e) }
             }

@@ -22,6 +22,7 @@ import me.zhanghai.android.files.provider.common.PosixFileModeBit
 import me.zhanghai.android.files.provider.common.PosixFileType
 import me.zhanghai.android.files.provider.common.PosixGroup
 import me.zhanghai.android.files.provider.common.PosixUser
+import me.zhanghai.android.files.provider.common.SynchronousReadInputStream
 import me.zhanghai.android.files.provider.common.toByteString
 import me.zhanghai.android.libarchive.Archive
 import me.zhanghai.android.libarchive.ArchiveEntry
@@ -230,7 +231,7 @@ class ReadArchive : Closeable {
             get() = type == PosixFileType.SYMBOLIC_LINK
     }
 
-    private inner class DataInputStream : InputStream() {
+    private inner class DataInputStream : InputStream(), SynchronousReadInputStream {
         private val oneByteBuffer = ByteBuffer.allocateDirect(1)
 
         @Throws(IOException::class)

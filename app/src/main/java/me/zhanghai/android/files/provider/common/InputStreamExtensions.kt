@@ -26,6 +26,20 @@ import java.util.concurrent.atomic.AtomicReference
  */
 internal interface SynchronousReadInputStream
 
+internal fun InputStream.requiresSynchronousRead(): Boolean {
+    var current: InputStream = this
+    while (true) {
+        if (current is SynchronousReadInputStream) {
+            return true
+        }
+        if (current is DelegateInputStream) {
+            current = current.delegateInputStream
+        } else {
+            return false
+        }
+    }
+}
+
 private class BufferChunk(val bytes: ByteArray, val size: Int)
 
 private val EOF_CHUNK = BufferChunk(ByteArray(0), -1)
@@ -71,25 +85,20 @@ fun InputStream.copyTo(
         }
     }
 
-    val firstRead = read(initialBuffer)
-    if (firstRead == -1) {
-        listener?.invoke(0)
-        return 0L
+    // Copy small payloads (<= 32 KiB) using only the 16 KiB buffer.
+    while (totalCopiedSize <= LARGE_BUFFER_PROMOTE_THRESHOLD) {
+        val readSize = read(initialBuffer)
+        if (readSize == -1) {
+            listener?.invoke(copiedSize)
+            return totalCopiedSize
+        }
+        outputStream.write(initialBuffer, 0, readSize)
+        recordWritten(readSize)
     }
-    outputStream.write(initialBuffer, 0, firstRead)
-    recordWritten(firstRead)
 
-    val secondRead = read(initialBuffer)
-    if (secondRead == -1) {
-        listener?.invoke(copiedSize)
-        return totalCopiedSize
-    }
-    outputStream.write(initialBuffer, 0, secondRead)
-    recordWritten(secondRead)
-
-    // Stream has more than two initial chunks; promote to a large buffer for throughput.
+    // Stream exceeds 32 KiB; promote to a 512 KiB buffer for throughput.
     val firstLargeBuffer = ByteArray(BUFFER_SIZE)
-    if (this is SynchronousReadInputStream) {
+    if (requiresSynchronousRead()) {
         while (true) {
             val readSize = read(firstLargeBuffer)
             if (readSize == -1) {
@@ -102,8 +111,18 @@ fun InputStream.copyTo(
         return totalCopiedSize
     }
 
-    val thirdRead = read(firstLargeBuffer)
-    if (thirdRead == -1) {
+    val firstLargeRead = read(firstLargeBuffer)
+    if (firstLargeRead == -1) {
+        listener?.invoke(copiedSize)
+        return totalCopiedSize
+    }
+    outputStream.write(firstLargeBuffer, 0, firstLargeRead)
+    recordWritten(firstLargeRead)
+
+    // Read one more chunk synchronously before allocating a second 512 KiB buffer and starting
+    // the background reader so medium copies stay single-buffered.
+    val secondLargeRead = read(firstLargeBuffer)
+    if (secondLargeRead == -1) {
         listener?.invoke(copiedSize)
         return totalCopiedSize
     }
@@ -156,8 +175,8 @@ fun InputStream.copyTo(
 
     if (readerFuture == null) {
         // Fallback to synchronous loop if reader pool is saturated.
-        outputStream.write(firstLargeBuffer, 0, thirdRead)
-        recordWritten(thirdRead)
+        outputStream.write(firstLargeBuffer, 0, secondLargeRead)
+        recordWritten(secondLargeRead)
         while (true) {
             val readSize = read(firstLargeBuffer)
             if (readSize == -1) {
@@ -172,8 +191,8 @@ fun InputStream.copyTo(
 
     var eofReached = false
     try {
-        outputStream.write(firstLargeBuffer, 0, thirdRead)
-        recordWritten(thirdRead)
+        outputStream.write(firstLargeBuffer, 0, secondLargeRead)
+        recordWritten(secondLargeRead)
         emptyQueue.put(firstLargeBuffer)
 
         while (true) {
@@ -249,6 +268,7 @@ private fun awaitLatchUninterruptibly(latch: CountDownLatch, timeoutMillis: Long
 }
 
 private const val INITIAL_BUFFER_SIZE = 16 * 1024
+private const val LARGE_BUFFER_PROMOTE_THRESHOLD = 32L * 1024L
 private const val BUFFER_SIZE = 512 * 1024
 private const val READER_EXIT_WAIT_MILLIS = 500L
 

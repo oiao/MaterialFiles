@@ -4,6 +4,8 @@ import java.io.IOException
 import java.io.InputStream
 
 open class DelegateInputStream(private val inputStream: InputStream) : InputStream() {
+    internal val delegateInputStream: InputStream
+        get() = inputStream
     @Throws(IOException::class)
     override fun read(): Int = inputStream.read()
 
