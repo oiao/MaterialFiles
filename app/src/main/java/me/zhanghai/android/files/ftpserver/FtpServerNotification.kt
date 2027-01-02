@@ -7,6 +7,7 @@ package me.zhanghai.android.files.ftpserver
 
 import android.app.PendingIntent
 import android.app.Service
+import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -66,7 +67,16 @@ class FtpServerNotification(private val service: Service) {
                 R.drawable.stop_icon_white_24dp, service.getString(R.string.stop), stopPendingIntent
             )
             .build()
-        service.startForeground(NotificationIds.FTP_SERVER, notification)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceCompat.startForeground(
+                service,
+                NotificationIds.FTP_SERVER,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            service.startForeground(NotificationIds.FTP_SERVER, notification)
+        }
     }
 
     fun stopForeground() {
