@@ -1850,12 +1850,11 @@ private fun FileJob.save(source: Path, target: Path) {
     val targetParent = target.parent
     val transferInfo = TransferInfo(scanInfo, targetParent)
     val actionAllInfo = ActionAllInfo(replace = true)
-    val copied = copy(source, target, false, transferInfo, actionAllInfo)
-    if (!copied) {
-        return
-    }
+    val copiedTarget = copy(source, target, false, transferInfo, actionAllInfo) ?: return
     showToast(
-        getString(R.string.save_as_success_format, getFileName(target), getFileName(targetParent))
+        getString(
+            R.string.save_as_success_format, getFileName(copiedTarget), getFileName(targetParent)
+        )
     )
 }
 
