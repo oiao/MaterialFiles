@@ -19,7 +19,7 @@ import me.zhanghai.android.files.provider.webdav.client.creationTime
 import me.zhanghai.android.files.provider.webdav.client.isDirectory
 import me.zhanghai.android.files.provider.webdav.client.isSymbolicLink
 import me.zhanghai.android.files.provider.webdav.client.lastModifiedTime
-import me.zhanghai.android.files.provider.webdav.client.size
+import me.zhanghai.android.files.provider.webdav.client.sizeOrNull
 
 @Parcelize
 internal data class WebDavFileAttributes(
@@ -28,7 +28,8 @@ internal data class WebDavFileAttributes(
     override val creationTime: @WriteWith<FileTimeParceler> FileTime,
     override val type: BasicFileType,
     override val size: Long,
-    override val fileKey: Parcelable
+    override val fileKey: Parcelable,
+    override val sizeKnown: Boolean = true
 ) : AbstractBasicFileAttributes() {
     companion object {
         fun from(response: Response, path: WebDavPath): WebDavFileAttributes =
@@ -43,10 +44,13 @@ internal data class WebDavFileAttributes(
                     } else {
                         BasicFileType.REGULAR_FILE
                     }
-                    val size = response.size
+                    val contentLength = response.sizeOrNull
+                    val sizeKnown = contentLength != null && contentLength >= 0L
+                    val size = if (sizeKnown) contentLength!! else 0L
                     val fileKey = path
                     WebDavFileAttributes(
-                        lastModifiedTime, lastAccessTime, creationTime, type, size, fileKey
+                        lastModifiedTime, lastAccessTime, creationTime, type, size, fileKey,
+                        sizeKnown
                     )
                 }
                 response.isSymbolicLink -> {
@@ -57,7 +61,8 @@ internal data class WebDavFileAttributes(
                     val size = 0L
                     val fileKey = path
                     WebDavFileAttributes(
-                        lastModifiedTime, lastAccessTime, creationTime, type, size, fileKey
+                        lastModifiedTime, lastAccessTime, creationTime, type, size, fileKey,
+                        sizeKnown = false
                     )
                 }
                 else -> error(response)

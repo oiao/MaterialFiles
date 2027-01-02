@@ -8,12 +8,14 @@ package me.zhanghai.android.files.provider.common
 import android.os.Parcelable
 import java8.nio.file.attribute.FileTime
 
-abstract class AbstractPosixFileAttributes : Parcelable, PosixFileAttributes {
+abstract class AbstractPosixFileAttributes : Parcelable, PosixFileAttributes, SizeAwareFileAttributes {
     protected abstract val lastModifiedTime: FileTime
     protected abstract val lastAccessTime: FileTime
     protected abstract val creationTime: FileTime
     protected abstract val type: PosixFileType
     protected abstract val size: Long
+    protected open val sizeKnown: Boolean
+        get() = true
     protected abstract val fileKey: Parcelable
     protected abstract val owner: PosixUser?
     protected abstract val group: PosixGroup?
@@ -29,6 +31,8 @@ abstract class AbstractPosixFileAttributes : Parcelable, PosixFileAttributes {
     override fun type(): PosixFileType = type
 
     override fun size(): Long = size
+
+    override fun isSizeKnown(): Boolean = sizeKnown
 
     override fun fileKey(): Parcelable = fileKey
 

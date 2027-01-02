@@ -10,7 +10,6 @@ import java8.nio.file.AtomicMoveNotSupportedException
 import java8.nio.file.CopyOption
 import java8.nio.file.FileAlreadyExistsException
 import java8.nio.file.LinkOption
-import java8.nio.file.NoSuchFileException
 import java8.nio.file.OpenOption
 import java8.nio.file.Path
 import java8.nio.file.StandardCopyOption
@@ -48,8 +47,9 @@ internal object ForeignCopyMove {
     )
 
     private data class RegularFileIdentity(
-        val size: Long,
-        val lastModifiedTime: FileTime
+        val knownSize: Long,
+        val lastModifiedTime: FileTime,
+        val fileKey: Any?
     )
 
     private val resumableTransfers =
@@ -160,6 +160,7 @@ internal object ForeignCopyMove {
             && targetProvider.uploadFromSource(source, target, knownSize, copyOptions)) {
             return
         }
+        var allowPartStaging = true
         if (targetProvider != null
             && targetProvider.supportsAtomicPartUpload()
             && knownSize >= ATOMIC_PART_THRESHOLD_BYTES) {
@@ -169,9 +170,10 @@ internal object ForeignCopyMove {
                 )) {
                 return
             }
+            allowPartStaging = false
         }
         copyRegularFileDirect(
-            source, target, targetProvider, knownSize, copyOptions, openOptions
+            source, target, targetProvider, knownSize, copyOptions, openOptions, allowPartStaging
         )
     }
 
@@ -187,7 +189,9 @@ internal object ForeignCopyMove {
     ): Boolean {
         val sourceLastModifiedMillis = sourceAttributes.lastModifiedTime().toMillis()
         val key = ResumableTransferKey(source.toUri().toString(), target.toUri().toString())
-        val existingState = resumableTransfers[key]
+        // Claim any parked resumable state exclusively so concurrent transfers for the same
+        // source/target pair never interfere with each other's active part file.
+        val existingState = resumableTransfers.remove(key)
 
         var resumeOffset = 0L
         var partPath: Path? = null
@@ -214,7 +218,6 @@ internal object ForeignCopyMove {
                 }
             }
             if (partPath == null) {
-                resumableTransfers.remove(key, existingState)
                 deletePartQuietly(existingState.partPath)
             }
         }
@@ -234,12 +237,14 @@ internal object ForeignCopyMove {
                 )
             }
         } catch (e: InterruptedIOException) {
+            if (resumeOffset > 0L) {
+                deletePartQuietly(partPath)
+            }
             throw e
         } catch (e: IOException) {
             if (resumeOffset > 0L) {
                 deletePartQuietly(partPath)
             }
-            resumableTransfers.remove(key)
             // Server may reject hidden dotfiles; gracefully fall back to direct upload.
             return false
         }
@@ -247,10 +252,6 @@ internal object ForeignCopyMove {
         val isPipelinedStream = outputStream is TrackedUploadOutputStream
         val countingOutput = if (isPipelinedStream) null else CountingOutputStream(outputStream)
         val writeTarget = countingOutput ?: outputStream
-
-        resumableTransfers[key] = ResumableTransferState(
-            knownSize, sourceLastModifiedMillis, partPath, resumeOffset, isPipelinedStream
-        )
 
         var successful = false
         var cancelled = false
@@ -294,33 +295,38 @@ internal object ForeignCopyMove {
                 e.printStackTrace()
             } finally {
                 if (!successful) {
-                    if (cancelled || discardPart) {
-                        resumableTransfers.remove(key)
-                        deletePartQuietly(partPath)
-                    } else if (outputStream is TrackedUploadOutputStream) {
-                        val verified = outputStream.verifiedContiguousOffset
-                        if (!outputStream.hasUncertainWrites && verified in 1 until knownSize) {
-                            resumableTransfers[key] = ResumableTransferState(
-                                knownSize, sourceLastModifiedMillis, partPath, verified,
-                                isPipelined = true
-                            )
-                        } else {
-                            resumableTransfers.remove(key)
-                            deletePartQuietly(partPath)
+                    val resumableState = when {
+                        cancelled || discardPart -> null
+                        outputStream is TrackedUploadOutputStream -> {
+                            val verified = outputStream.verifiedContiguousOffset
+                            if (!outputStream.hasUncertainWrites && verified in 1 until knownSize) {
+                                ResumableTransferState(
+                                    knownSize, sourceLastModifiedMillis, partPath, verified,
+                                    isPipelined = true
+                                )
+                            } else {
+                                null
+                            }
                         }
-                    } else if (targetProvider.supportsResumeUpload()) {
-                        val maxWritten = resumeOffset + (countingOutput?.bytesWritten ?: 0L)
-                        if (maxWritten in 1 until knownSize) {
-                            resumableTransfers[key] = ResumableTransferState(
-                                knownSize, sourceLastModifiedMillis, partPath, maxWritten,
-                                isPipelined = false
-                            )
-                        } else {
-                            resumableTransfers.remove(key)
-                            deletePartQuietly(partPath)
+                        targetProvider.supportsResumeUpload() -> {
+                            val maxWritten = resumeOffset + (countingOutput?.bytesWritten ?: 0L)
+                            if (maxWritten in 1 until knownSize) {
+                                ResumableTransferState(
+                                    knownSize, sourceLastModifiedMillis, partPath, maxWritten,
+                                    isPipelined = false
+                                )
+                            } else {
+                                null
+                            }
+                        }
+                        else -> null
+                    }
+                    if (resumableState != null) {
+                        val displaced = resumableTransfers.put(key, resumableState)
+                        if (displaced != null && displaced.partPath != partPath) {
+                            deletePartQuietly(displaced.partPath)
                         }
                     } else {
-                        resumableTransfers.remove(key)
                         deletePartQuietly(partPath)
                     }
                 }
@@ -329,9 +335,7 @@ internal object ForeignCopyMove {
 
         try {
             promotePartFile(partPath, target, copyOptions.replaceExisting)
-            resumableTransfers.remove(key)
         } catch (e: IOException) {
-            resumableTransfers.remove(key)
             try {
                 partPath.deleteIfExists()
             } catch (e2: IOException) {
@@ -381,20 +385,102 @@ internal object ForeignCopyMove {
         partPath: Path,
         target: Path
     ): Boolean {
-        if (error is InterruptedIOException || error is AccessDeniedException
-            || error is NoSuchFileException) {
+        if (error !is FileAlreadyExistsException) {
             return false
         }
-        if (error is FileAlreadyExistsException) {
-            return true
-        }
-        // Only delete an existing target when both the staged part file and target are verified
-        // to exist, ruling out transient disconnects, timeouts, or missing part files.
         return try {
             partPath.exists(LinkOption.NOFOLLOW_LINKS) && target.exists(LinkOption.NOFOLLOW_LINKS)
         } catch (e: IOException) {
             false
         }
+    }
+
+    @Throws(IOException::class)
+    private fun openNewOutputStream(
+        path: Path,
+        targetProvider: RemoteTransferProvider?,
+        knownSize: Long
+    ): OutputStream =
+        if (targetProvider != null) {
+            targetProvider.newUploadOutputStream(
+                path, knownSize, 0L, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE
+            )
+        } else {
+            path.newOutputStream(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+        }
+
+    @Throws(IOException::class)
+    private fun writeAndVerifyStream(
+        inputStream: InputStream,
+        outputStream: OutputStream,
+        destination: Path,
+        knownSize: Long,
+        copyOptions: CopyOptions
+    ) {
+        var successful = false
+        try {
+            val copiedBytes = inputStream.copyTo(
+                outputStream, copyOptions.progressIntervalMillis, copyOptions.progressListener
+            )
+            if (knownSize >= 0L && copiedBytes != knownSize) {
+                throw IOException(
+                    "Incomplete copy: expected $knownSize bytes, copied $copiedBytes"
+                )
+            }
+            successful = true
+        } catch (t: Throwable) {
+            (outputStream as? AbortableOutputStream)?.abort()
+            throw t
+        } finally {
+            try {
+                outputStream.close()
+            } catch (e: IOException) {
+                if (successful) {
+                    successful = false
+                    throw e
+                }
+                e.printStackTrace()
+            } finally {
+                if (!successful) {
+                    deletePartQuietly(destination)
+                }
+            }
+        }
+    }
+
+    @Throws(IOException::class)
+    private fun tryCopyToEphemeralPartAndPromote(
+        inputStream: InputStream,
+        target: Path,
+        targetProvider: RemoteTransferProvider?,
+        knownSize: Long,
+        copyOptions: CopyOptions
+    ): Boolean {
+        val partPath = buildPartPath(target) ?: return false
+        val outputStream = try {
+            openNewOutputStream(partPath, targetProvider, knownSize)
+        } catch (e: InterruptedIOException) {
+            throw e
+        } catch (e: AccessDeniedException) {
+            throw e
+        } catch (e: UnsupportedOperationException) {
+            return false
+        } catch (e: IOException) {
+            // Remote servers may reject hidden dotfiles; fall back to direct copy only for remote
+            // providers so local errors like ENOSPC never delete the existing target.
+            if (targetProvider != null) {
+                return false
+            }
+            throw e
+        }
+        writeAndVerifyStream(inputStream, outputStream, partPath, knownSize, copyOptions)
+        try {
+            promotePartFile(partPath, target, copyOptions.replaceExisting)
+        } catch (e: IOException) {
+            deletePartQuietly(partPath)
+            throw e
+        }
+        return true
     }
 
     @Throws(IOException::class)
@@ -404,56 +490,25 @@ internal object ForeignCopyMove {
         targetProvider: RemoteTransferProvider?,
         knownSize: Long,
         copyOptions: CopyOptions,
-        openOptions: Array<LinkOption>
+        openOptions: Array<LinkOption>,
+        allowPartStaging: Boolean = true
     ) {
         source.newInputStream(*openOptions).use { inputStream ->
+            if (allowPartStaging && copyOptions.replaceExisting
+                && target.exists(LinkOption.NOFOLLOW_LINKS)
+            ) {
+                val staged = tryCopyToEphemeralPartAndPromote(
+                    inputStream, target, targetProvider, knownSize, copyOptions
+                )
+                if (staged) {
+                    return
+                }
+            }
             if (copyOptions.replaceExisting) {
                 target.deleteIfExists()
             }
-            val outputStream = if (targetProvider != null) {
-                targetProvider.newUploadOutputStream(
-                    target, knownSize, 0L, StandardOpenOption.CREATE_NEW,
-                    StandardOpenOption.WRITE
-                )
-            } else {
-                target.newOutputStream(StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
-            }
-            var successful = false
-            try {
-                val copiedBytes = inputStream.copyTo(
-                    outputStream, copyOptions.progressIntervalMillis,
-                    copyOptions.progressListener
-                )
-                if (knownSize >= 0L && copiedBytes != knownSize) {
-                    throw IOException(
-                        "Incomplete copy: expected $knownSize bytes, copied $copiedBytes"
-                    )
-                }
-                successful = true
-            } catch (t: Throwable) {
-                (outputStream as? AbortableOutputStream)?.abort()
-                throw t
-            } finally {
-                try {
-                    outputStream.close()
-                } catch (e: IOException) {
-                    if (successful) {
-                        successful = false
-                        throw e
-                    }
-                    e.printStackTrace()
-                } finally {
-                    if (!successful) {
-                        try {
-                            target.deleteIfExists()
-                        } catch (e: IOException) {
-                            e.printStackTrace()
-                        } catch (e: UnsupportedOperationException) {
-                            e.printStackTrace()
-                        }
-                    }
-                }
-            }
+            val outputStream = openNewOutputStream(target, targetProvider, knownSize)
+            writeAndVerifyStream(inputStream, outputStream, target, knownSize, copyOptions)
         }
     }
 
@@ -571,20 +626,18 @@ internal object ForeignCopyMove {
         }
     }
 
-    private fun readRegularFileIdentityOrNull(path: Path): RegularFileIdentity? =
-        try {
-            val attributes = path.readAttributes(
-                BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS
-            )
-            val knownSize = attributes.knownSizeOrMinusOne()
-            if (attributes.isRegularFile && knownSize >= 0L) {
-                RegularFileIdentity(knownSize, attributes.lastModifiedTime())
-            } else {
-                null
-            }
-        } catch (e: IOException) {
-            null
+    @Throws(IOException::class)
+    private fun readRegularFileIdentity(path: Path): RegularFileIdentity? {
+        val attributes = path.readAttributes(
+            BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS
+        )
+        if (!attributes.isRegularFile) {
+            return null
         }
+        return RegularFileIdentity(
+            attributes.knownSizeOrMinusOne(), attributes.lastModifiedTime(), attributes.fileKey()
+        )
+    }
 
     @Throws(IOException::class)
     fun move(source: Path, target: Path, vararg options: CopyOption) {
@@ -595,7 +648,7 @@ internal object ForeignCopyMove {
                 "Cannot move file atomically to foreign provider"
             )
         }
-        val preMoveIdentity = readRegularFileIdentityOrNull(source)
+        val preMoveIdentity = readRegularFileIdentity(source)
         val optionsForCopy = if (copyOptions.copyAttributes && copyOptions.noFollowLinks) {
             options
         } else {
@@ -606,33 +659,20 @@ internal object ForeignCopyMove {
         }
         copy(source, target, *optionsForCopy)
         if (preMoveIdentity != null) {
-            val postMoveIdentity = readRegularFileIdentityOrNull(source)
-            if (postMoveIdentity != null && postMoveIdentity != preMoveIdentity) {
+            val postMoveIdentity = try {
+                readRegularFileIdentity(source)
+            } catch (e: IOException) {
+                if (e is InterruptedIOException && e !is SocketTimeoutException) {
+                    throw e
+                }
+                throw IOException("Failed to verify source file after copy: $source", e)
+            }
+            if (postMoveIdentity != preMoveIdentity) {
                 throw IOException("Source file changed during move: $source")
             }
         }
-        try {
-            source.delete()
-        } catch (e: IOException) {
-            if (e !is NoSuchFileException) {
-                try {
-                    target.delete()
-                } catch (e2: IOException) {
-                    e.addSuppressed(e2)
-                } catch (e2: UnsupportedOperationException) {
-                    e.addSuppressed(e2)
-                }
-            }
-            throw e
-        } catch (e: UnsupportedOperationException) {
-            try {
-                target.delete()
-            } catch (e2: IOException) {
-                e.addSuppressed(e2)
-            } catch (e2: UnsupportedOperationException) {
-                e.addSuppressed(e2)
-            }
-            throw e
-        }
+        // Preserve target if deleting source fails so an ambiguous remote delete failure or
+        // overwrite cannot lose both copies.
+        source.delete()
     }
 }

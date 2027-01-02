@@ -32,7 +32,8 @@ internal data class SftpFileAttributes(
     override val owner: PosixUser?,
     override val group: PosixGroup?,
     override val mode: Set<PosixFileModeBit>?,
-    override val seLinuxContext: ByteString?
+    override val seLinuxContext: ByteString?,
+    override val sizeKnown: Boolean = true
 ) : AbstractPosixFileAttributes() {
     companion object {
         fun from(attributes: FileAttributes, path: SftpPath): SftpFileAttributes {
@@ -56,7 +57,8 @@ internal data class SftpFileAttributes(
                 type = PosixFileType.REGULAR_FILE
                 mode = null
             }
-            val size = if (attributes.has(FileAttributes.Flag.SIZE)) attributes.size else 0
+            val sizeKnown = attributes.has(FileAttributes.Flag.SIZE) && attributes.size >= 0L
+            val size = if (sizeKnown) attributes.size else 0L
             val fileKey = path
             val owner: PosixUser?
             val group: PosixGroup?
@@ -70,7 +72,7 @@ internal data class SftpFileAttributes(
             val seLinuxContext = null
             return SftpFileAttributes(
                 lastModifiedTime, lastAccessTime, creationTime, type, size, fileKey, owner, group,
-                mode, seLinuxContext
+                mode, seLinuxContext, sizeKnown
             )
         }
     }

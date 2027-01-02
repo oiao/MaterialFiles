@@ -25,5 +25,8 @@ val Response.isSymbolicLink: Boolean
 val Response.lastModifiedTime: Instant?
     get() = this[GetLastModified::class.java]?.lastModified
 
+val Response.sizeOrNull: Long?
+    get() = this[GetContentLength::class.java]?.contentLength
+
 val Response.size: Long
-    get() = this[GetContentLength::class.java]?.contentLength ?: 0
+    get() = sizeOrNull ?: 0

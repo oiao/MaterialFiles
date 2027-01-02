@@ -6,15 +6,16 @@
 package me.zhanghai.android.files.provider.common
 
 import android.os.Parcelable
-import java8.nio.file.attribute.BasicFileAttributes
 import java8.nio.file.attribute.FileTime
 
-abstract class AbstractBasicFileAttributes : BasicFileAttributes, Parcelable {
+abstract class AbstractBasicFileAttributes : SizeAwareFileAttributes, Parcelable {
     protected abstract val lastModifiedTime: FileTime
     protected abstract val lastAccessTime: FileTime
     protected abstract val creationTime: FileTime
     protected abstract val type: BasicFileType
     protected abstract val size: Long
+    protected open val sizeKnown: Boolean
+        get() = true
     protected abstract val fileKey: Parcelable
 
     override fun lastModifiedTime(): FileTime = lastModifiedTime
@@ -32,6 +33,8 @@ abstract class AbstractBasicFileAttributes : BasicFileAttributes, Parcelable {
     override fun isOther(): Boolean = type == BasicFileType.OTHER
 
     override fun size(): Long = size
+
+    override fun isSizeKnown(): Boolean = sizeKnown
 
     override fun fileKey(): Parcelable? = fileKey
 }
