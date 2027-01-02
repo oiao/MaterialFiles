@@ -5,15 +5,14 @@
 
 package me.zhanghai.android.files.fileproperties.apk
 
-import android.os.AsyncTask
 import androidx.lifecycle.MutableLiveData
+import me.zhanghai.android.files.app.AppExecutors
 import me.zhanghai.android.files.app.packageManager
 import me.zhanghai.android.files.util.Failure
 import me.zhanghai.android.files.util.Loading
 import me.zhanghai.android.files.util.Stateful
 import me.zhanghai.android.files.util.Success
 import me.zhanghai.android.files.util.getPermissionInfoOrNull
-import me.zhanghai.android.files.util.valueCompat
 
 class PermissionListLiveData(
     private val permissionNames: Array<String>
@@ -23,8 +22,9 @@ class PermissionListLiveData(
     }
 
     private fun loadValue() {
-        value = Loading(value?.value)
-        AsyncTask.THREAD_POOL_EXECUTOR.execute {
+        val previousValue = value?.value
+        value = Loading(previousValue)
+        AppExecutors.ioExecutor.execute {
             val value = try {
                 val permissions = permissionNames.map { name ->
                     val packageManager = packageManager
@@ -36,7 +36,7 @@ class PermissionListLiveData(
                 }
                 Success(permissions)
             } catch (e: Exception) {
-                Failure(valueCompat.value, e)
+                Failure(previousValue, e)
             }
             postValue(value)
         }

@@ -85,6 +85,22 @@ class FileJobService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            super.onTimeout(startId, fgsType)
+        }
+        pendingJobs.clear()
+        synchronized(runningJobs) {
+            while (runningJobs.isNotEmpty()) {
+                runningJobs.removeFirst().value.cancel(true)
+            }
+            updateWakeWifiLockLocked()
+        }
+        notificationManager.cancel(FOREGROUND_PLACEHOLDER_NOTIFICATION_ID)
+        stopSelf(startId)
+        stopSelf()
+    }
+
     private fun ensureForegroundPlaceholder() {
         if (!notificationManager.isForeground) {
             val notification = fileJobNotificationTemplate.createBuilder(this)

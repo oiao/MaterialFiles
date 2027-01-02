@@ -32,7 +32,7 @@ class WriteArchive @Throws(ArchiveException::class) constructor(
     init {
         var successful = false
         try {
-            Archive.writeSetBytesPerBlock(archive, DEFAULT_BUFFER_SIZE)
+            Archive.writeSetBytesPerBlock(archive, IO_BUFFER_SIZE)
             Archive.writeSetBytesInLastBlock(archive, 1)
             Archive.writeSetFormat(archive, format)
             Archive.writeAddFilter(archive, filter)
@@ -137,7 +137,10 @@ class WriteArchive @Throws(ArchiveException::class) constructor(
         override fun write(b: Int) {
             oneByteBuffer.clear()
             oneByteBuffer.put(b.toByte())
-            Archive.writeData(archive, oneByteBuffer)
+            oneByteBuffer.flip()
+            while (oneByteBuffer.hasRemaining()) {
+                Archive.writeData(archive, oneByteBuffer)
+            }
         }
 
         @Throws(IOException::class)
@@ -147,5 +150,9 @@ class WriteArchive @Throws(ArchiveException::class) constructor(
                 Archive.writeData(archive, buffer)
             }
         }
+    }
+
+    companion object {
+        private const val IO_BUFFER_SIZE = 64 * 1024
     }
 }

@@ -911,6 +911,7 @@ object Client {
 
     @Throws(ClientException::class)
     private fun resolveHostName(hostName: String): String {
+        JcifsInitializer.ensureInitialized()
         val nameServiceClient = SingletonContext.getInstance().nameServiceClient
         val addresses = try {
             nameServiceClient.getAllByName(hostName, false).mapNotNull { it.toInetAddress() }

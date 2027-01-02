@@ -5,7 +5,6 @@
 
 package me.zhanghai.android.files.storage
 
-import android.os.AsyncTask
 import jcifs.context.SingletonContext
 import jcifs.smb.SmbException
 import jcifs.smb.SmbFile
@@ -16,6 +15,8 @@ import kotlinx.coroutines.channels.consumeEach
 import kotlinx.coroutines.channels.produce
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import me.zhanghai.android.files.app.AppExecutors
+import me.zhanghai.android.files.provider.smb.client.JcifsInitializer
 import me.zhanghai.android.files.util.CloseableLiveData
 import me.zhanghai.android.files.util.Failure
 import me.zhanghai.android.files.util.Loading
@@ -23,53 +24,71 @@ import me.zhanghai.android.files.util.Stateful
 import me.zhanghai.android.files.util.Success
 import me.zhanghai.android.files.util.getLocalAddress
 import me.zhanghai.android.files.util.toLinkedSet
-import me.zhanghai.android.files.util.valueCompat
+import java.io.InterruptedIOException
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.UnknownHostException
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicLong
 
 class LanSmbServerListLiveData : CloseableLiveData<Stateful<List<LanSmbServer>>>() {
     private var loadFuture: Future<*>? = null
+
+    private val loadGeneration = AtomicLong()
 
     init {
         loadValue()
     }
 
     fun loadValue() {
+        val generation = loadGeneration.incrementAndGet()
         cancelLoadingValue()
-        value = Loading(value?.value)
-        loadFuture = (AsyncTask.THREAD_POOL_EXECUTOR as ExecutorService).submit {
+        val initialServers = value?.value
+        value = Loading(initialServers)
+        loadFuture = AppExecutors.backgroundTaskExecutor.submit {
+            if (Thread.currentThread().isInterrupted || loadGeneration.get() != generation) {
+                return@submit
+            }
+            val displayedServers = initialServers?.toLinkedSet() ?: linkedSetOf()
             try {
+                JcifsInitializer.ensureInitialized()
                 val newServerSet = mutableSetOf<LanSmbServer>()
-                Executors.newFixedThreadPool(60).asCoroutineDispatcher().use { dispatcher ->
-                    runBlocking(dispatcher) {
-                        val serverChannel = produce {
-                            launch {
-                                getServersByComputerBrowserService().consumeEach { send(it) }
+                Executors.newFixedThreadPool(SUBNET_SCAN_CONCURRENCY).asCoroutineDispatcher()
+                    .use { dispatcher ->
+                        runBlocking(dispatcher) {
+                            val serverChannel = produce {
+                                launch {
+                                    getServersByComputerBrowserService().consumeEach { send(it) }
+                                }
+                                launch {
+                                    getServersByScanningSubnet().consumeEach { send(it) }
+                                }
                             }
-                            launch {
-                                getServersByScanningSubnet().consumeEach { send(it) }
+                            serverChannel.consumeEach {
+                                // Use linked set to preserve UI stability.
+                                displayedServers += it
+                                newServerSet += it
+                                if (!Thread.currentThread().isInterrupted &&
+                                    loadGeneration.get() == generation) {
+                                    postValue(Loading(displayedServers.toList()))
+                                }
                             }
-                        }
-                        serverChannel.consumeEach {
-                            // Use linked set to preserve UI stability.
-                            val serverSet = valueCompat.value?.toLinkedSet() ?: linkedSetOf()
-                            serverSet += it
-                            val servers = serverSet.toList()
-                            postValue(Loading(servers))
-                            newServerSet += it
                         }
                     }
-                }
                 // Remove old servers that aren't found any more.
-                val newServers = (valueCompat.value ?: emptyList()).toMutableList()
-                newServers.retainAll(newServerSet)
-                postValue(Success(newServers))
+                displayedServers.retainAll(newServerSet)
+                if (!Thread.currentThread().isInterrupted && loadGeneration.get() == generation) {
+                    postValue(Success(displayedServers.toList()))
+                }
+            } catch (e: InterruptedException) {
+                // Cancelled; do not publish a stale failure.
+            } catch (e: InterruptedIOException) {
+                // Cancelled; do not publish a stale failure.
             } catch (e: Exception) {
-                postValue(Failure(valueCompat.value, e))
+                if (!Thread.currentThread().isInterrupted && loadGeneration.get() == generation) {
+                    postValue(Failure(displayedServers.toList().ifEmpty { initialServers }, e))
+                }
             }
         }
     }
@@ -158,11 +177,16 @@ class LanSmbServerListLiveData : CloseableLiveData<Stateful<List<LanSmbServer>>>
         }
 
     override fun close() {
+        loadGeneration.incrementAndGet()
         cancelLoadingValue()
     }
 
     private fun cancelLoadingValue() {
         loadFuture?.cancel(true)
         loadFuture = null
+    }
+
+    companion object {
+        private const val SUBNET_SCAN_CONCURRENCY = 16
     }
 }

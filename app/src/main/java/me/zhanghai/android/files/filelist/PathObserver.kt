@@ -5,11 +5,11 @@
 
 package me.zhanghai.android.files.filelist
 
-import android.os.AsyncTask
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.MainThread
 import java8.nio.file.Path
+import me.zhanghai.android.files.app.AppExecutors
 import me.zhanghai.android.files.provider.common.PathObservable
 import me.zhanghai.android.files.provider.common.observe
 import me.zhanghai.android.files.util.closeSafe
@@ -19,11 +19,12 @@ import java.io.IOException
 class PathObserver(path: Path, @MainThread onChange: () -> Unit) : Closeable {
     private var pathObservable: PathObservable? = null
 
+    @Volatile
     private var closed = false
     private val lock = Any()
 
     init {
-        AsyncTask.THREAD_POOL_EXECUTOR.execute {
+        AppExecutors.ioExecutor.execute {
             synchronized(lock) {
                 if (closed) {
                     return@execute
@@ -38,26 +39,30 @@ class PathObserver(path: Path, @MainThread onChange: () -> Unit) : Closeable {
                     e.printStackTrace()
                     return@execute
                 }.apply {
-                    val mainHandler = Handler(Looper.getMainLooper())
-                    addObserver { mainHandler.post(onChange) }
+                    addObserver {
+                        mainHandler.post {
+                            if (!closed) {
+                                onChange()
+                            }
+                        }
+                    }
                 }
             }
         }
     }
 
     override fun close() {
-        AsyncTask.THREAD_POOL_EXECUTOR.execute {
+        closed = true
+        AppExecutors.ioExecutor.execute {
             synchronized(lock) {
-                if (closed) {
-                    return@execute
-                }
-                closed = true
                 pathObservable?.closeSafe()
+                pathObservable = null
             }
         }
     }
 
     companion object {
         private const val THROTTLE_INTERVAL_MILLIS = 1000L
+        private val mainHandler = Handler(Looper.getMainLooper())
     }
 }

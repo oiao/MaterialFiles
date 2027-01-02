@@ -5,8 +5,8 @@
 
 package me.zhanghai.android.files.fileproperties.checksum
 
-import android.os.AsyncTask
 import java8.nio.file.Path
+import me.zhanghai.android.files.app.AppExecutors
 import me.zhanghai.android.files.fileproperties.PathObserverLiveData
 import me.zhanghai.android.files.provider.common.newInputStream
 import me.zhanghai.android.files.util.Failure
@@ -14,12 +14,14 @@ import me.zhanghai.android.files.util.Loading
 import me.zhanghai.android.files.util.Stateful
 import me.zhanghai.android.files.util.Success
 import me.zhanghai.android.files.util.toHexString
-import me.zhanghai.android.files.util.valueCompat
-import java.util.concurrent.ExecutorService
+import java.io.InterruptedIOException
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicLong
 
 class ChecksumInfoLiveData(path: Path) : PathObserverLiveData<Stateful<ChecksumInfo>>(path) {
     private var future: Future<Unit>? = null
+
+    private val loadGeneration = AtomicLong()
 
     init {
         loadValue()
@@ -27,36 +29,65 @@ class ChecksumInfoLiveData(path: Path) : PathObserverLiveData<Stateful<ChecksumI
     }
 
     override fun loadValue() {
+        val generation = loadGeneration.incrementAndGet()
         future?.cancel(true)
-        value = Loading(value?.value)
-        future = (AsyncTask.THREAD_POOL_EXECUTOR as ExecutorService).submit<Unit> {
-            val value = try {
+        val previousValue = value?.value
+        value = Loading(previousValue)
+        future = AppExecutors.backgroundTaskExecutor.submit<Unit> {
+            if (Thread.currentThread().isInterrupted || loadGeneration.get() != generation) {
+                return@submit
+            }
+            val result = try {
                 val messageDigests =
                     ChecksumInfo.Algorithm.entries.associateWith { it.createMessageDigest() }
+                val digestList = messageDigests.values.toList()
                 path.newInputStream().use { inputStream ->
-                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    val buffer = ByteArray(CHECKSUM_BUFFER_SIZE)
                     while (true) {
+                        if (Thread.currentThread().isInterrupted ||
+                            loadGeneration.get() != generation) {
+                            return@submit
+                        }
                         val readSize = inputStream.read(buffer)
                         if (readSize == -1) {
                             break
                         }
-                        messageDigests.values.forEach { it.update(buffer, 0, readSize) }
+                        for (digest in digestList) {
+                            digest.update(buffer, 0, readSize)
+                        }
                     }
+                }
+                if (Thread.currentThread().isInterrupted || loadGeneration.get() != generation) {
+                    return@submit
                 }
                 val checksumInfo = ChecksumInfo(
                     messageDigests.mapValues { it.value.digest().toHexString() }
                 )
                 Success(checksumInfo)
+            } catch (e: InterruptedException) {
+                return@submit
+            } catch (e: InterruptedIOException) {
+                return@submit
             } catch (e: Exception) {
-                Failure(valueCompat.value, e)
+                if (Thread.currentThread().isInterrupted || loadGeneration.get() != generation) {
+                    return@submit
+                }
+                Failure(previousValue, e)
             }
-            postValue(value)
+            if (!Thread.currentThread().isInterrupted && loadGeneration.get() == generation) {
+                postValue(result)
+            }
         }
     }
 
     override fun close() {
+        loadGeneration.incrementAndGet()
         super.close()
 
         future?.cancel(true)
+    }
+
+    companion object {
+        private const val CHECKSUM_BUFFER_SIZE = 256 * 1024
     }
 }

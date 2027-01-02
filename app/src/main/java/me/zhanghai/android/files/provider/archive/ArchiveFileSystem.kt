@@ -23,11 +23,16 @@ import me.zhanghai.android.files.provider.archive.archiver.ReadArchive
 import me.zhanghai.android.files.provider.common.ByteString
 import me.zhanghai.android.files.provider.common.ByteStringBuilder
 import me.zhanghai.android.files.provider.common.ByteStringListPathCreator
+import me.zhanghai.android.files.provider.common.DelegateInputStream
 import me.zhanghai.android.files.provider.common.IsDirectoryException
 import me.zhanghai.android.files.provider.common.toByteString
 import me.zhanghai.android.libarchive.ArchiveException
 import java.io.IOException
 import java.io.InputStream
+import java.io.InterruptedIOException
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 internal class ArchiveFileSystem(
     private val provider: ArchiveFileSystemProvider,
@@ -49,6 +54,7 @@ internal class ArchiveFileSystem(
 
     private val lock = Any()
 
+    @Volatile
     private var isOpen = true
 
     private var passwords = listOf<String>()
@@ -58,6 +64,14 @@ internal class ArchiveFileSystem(
     private var entries: Map<Path, ReadArchive.Entry>? = null
 
     private var tree: Map<Path, List<Path>>? = null
+
+    private val sessionLock = Any()
+
+    private var cachedSession: ArchiveReader.Session? = null
+
+    private var sessionCloseFuture: ScheduledFuture<*>? = null
+
+    private var sessionGeneration: Long = 0
 
     @Throws(IOException::class)
     fun getEntry(path: Path): ReadArchive.Entry =
@@ -73,20 +87,205 @@ internal class ArchiveFileSystem(
         }
 
     @Throws(IOException::class)
-    fun newInputStream(file: Path): InputStream =
-        synchronized(lock) {
+    fun newInputStream(file: Path): InputStream {
+        val (entry, currentPasswords) = synchronized(lock) {
             ensureEntriesLocked(file)
             val entry = getEntryLocked(file)
             if (entry.isDirectory) {
                 throw IsDirectoryException(file.toString())
             }
-            val inputStream = try {
-                ArchiveReader.newInputStream(archiveFile, passwords, entry)
+            entry to passwords
+        }
+        val (borrowedSession, generation) = borrowSession(entry.index)
+        if (borrowedSession != null) {
+            val stream = try {
+                borrowedSession.advanceTo(entry)
+            } catch (e: InterruptedIOException) {
+                closeSessionQuietly(borrowedSession)
+                throw e
+            } catch (e: ArchiveException) {
+                closeSessionQuietly(borrowedSession)
+                val mapped = e.toFileSystemOrInterruptedIOException(file)
+                if (mapped is InterruptedIOException) {
+                    throw mapped
+                }
+                null
+            } catch (e: Exception) {
+                closeSessionQuietly(borrowedSession)
+                null
+            }
+            if (stream != null) {
+                return ArchiveExceptionInputStream(
+                    ReusableSessionInputStream(stream, borrowedSession, generation), file
+                )
+            }
+            closeSessionQuietly(borrowedSession)
+        }
+        val freshGeneration = synchronized(sessionLock) { sessionGeneration }
+        val session = try {
+            ArchiveReader.openSession(archiveFile, currentPasswords)
+        } catch (e: ArchiveException) {
+            throw e.toFileSystemOrInterruptedIOException(file)
+        }
+        var successful = false
+        val stream = try {
+            val dataStream = try {
+                session.advanceTo(entry)
             } catch (e: ArchiveException) {
                 throw e.toFileSystemOrInterruptedIOException(file)
             } ?: throw NoSuchFileException(file.toString())
-            ArchiveExceptionInputStream(inputStream, file)
+            successful = true
+            dataStream
+        } finally {
+            if (!successful) {
+                closeSessionQuietly(session)
+            }
         }
+        return ArchiveExceptionInputStream(
+            ReusableSessionInputStream(stream, session, freshGeneration), file
+        )
+    }
+
+    private fun borrowSession(targetEntryIndex: Int): Pair<ArchiveReader.Session?, Long> {
+        var staleSession: ArchiveReader.Session? = null
+        val result = synchronized(sessionLock) {
+            val session = cachedSession
+            if (session != null) {
+                sessionCloseFuture?.cancel(false)
+                sessionCloseFuture = null
+                cachedSession = null
+                if (targetEntryIndex >= 0 && session.nextEntryIndex <= targetEntryIndex) {
+                    session to sessionGeneration
+                } else {
+                    staleSession = session
+                    null to sessionGeneration
+                }
+            } else {
+                null to sessionGeneration
+            }
+        }
+        staleSession?.let { closeSessionQuietly(it) }
+        return result
+    }
+
+    private fun returnSession(session: ArchiveReader.Session, generation: Long) {
+        val shouldCloseImmediately = synchronized(sessionLock) {
+            if (!isOpen || generation != sessionGeneration || cachedSession != null) {
+                true
+            } else {
+                cachedSession = session
+                sessionCloseFuture?.cancel(false)
+                sessionCloseFuture = sessionCloseExecutor.schedule({
+                    val sessionToClose = synchronized(sessionLock) {
+                        if (cachedSession === session) {
+                            cachedSession = null
+                            sessionCloseFuture = null
+                            session
+                        } else {
+                            null
+                        }
+                    }
+                    sessionToClose?.let { closeSessionQuietly(it) }
+                }, SESSION_IDLE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS)
+                false
+            }
+        }
+        if (shouldCloseImmediately) {
+            closeSessionQuietly(session)
+        }
+    }
+
+    fun closeCachedSession() {
+        val sessionToClose = synchronized(sessionLock) {
+            sessionCloseFuture?.cancel(false)
+            sessionCloseFuture = null
+            cachedSession.also { cachedSession = null }
+        }
+        sessionToClose?.let { closeSessionQuietly(it) }
+    }
+
+    private fun invalidateSessions() {
+        val sessionToClose = synchronized(sessionLock) {
+            ++sessionGeneration
+            sessionCloseFuture?.cancel(false)
+            sessionCloseFuture = null
+            cachedSession.also { cachedSession = null }
+        }
+        sessionToClose?.let { closeSessionQuietly(it) }
+    }
+
+    private fun closeSessionQuietly(session: ArchiveReader.Session) {
+        try {
+            session.close()
+        } catch (e: IOException) {
+            e.printStackTrace()
+        }
+    }
+
+    private inner class ReusableSessionInputStream(
+        inputStream: InputStream,
+        private val session: ArchiveReader.Session,
+        private val generation: Long
+    ) : DelegateInputStream(inputStream) {
+        private var failed = false
+        private var closed = false
+
+        @Throws(IOException::class)
+        override fun read(): Int =
+            try {
+                super.read()
+            } catch (e: Exception) {
+                failed = true
+                throw e
+            }
+
+        @Throws(IOException::class)
+        override fun read(b: ByteArray): Int =
+            try {
+                super.read(b)
+            } catch (e: Exception) {
+                failed = true
+                throw e
+            }
+
+        @Throws(IOException::class)
+        override fun read(b: ByteArray, off: Int, len: Int): Int =
+            try {
+                super.read(b, off, len)
+            } catch (e: Exception) {
+                failed = true
+                throw e
+            }
+
+        @Throws(IOException::class)
+        override fun skip(n: Long): Long =
+            try {
+                super.skip(n)
+            } catch (e: Exception) {
+                failed = true
+                throw e
+            }
+
+        @Throws(IOException::class)
+        override fun close() {
+            if (closed) {
+                return
+            }
+            closed = true
+            try {
+                super.close()
+            } catch (e: Exception) {
+                failed = true
+                closeSessionQuietly(session)
+                throw e
+            }
+            if (failed) {
+                closeSessionQuietly(session)
+            } else {
+                returnSession(session, generation)
+            }
+        }
+    }
 
     @Throws(IOException::class)
     fun getDirectoryChildren(directory: Path): List<Path> =
@@ -117,6 +316,7 @@ internal class ArchiveFileSystem(
             }
             passwords += password
         }
+        invalidateSessions()
     }
 
     fun refresh() {
@@ -126,6 +326,7 @@ internal class ArchiveFileSystem(
             }
             isRefreshNeeded = true
         }
+        invalidateSessions()
     }
 
     @Throws(IOException::class)
@@ -148,7 +349,7 @@ internal class ArchiveFileSystem(
     override fun provider(): FileSystemProvider = provider
 
     override fun close() {
-        synchronized(lock) {
+        val wasOpen = synchronized(lock) {
             if (!isOpen) {
                 return
             }
@@ -157,6 +358,10 @@ internal class ArchiveFileSystem(
             entries = null
             tree = null
             isOpen = false
+            true
+        }
+        if (wasOpen) {
+            invalidateSessions()
         }
     }
 
@@ -227,6 +432,15 @@ internal class ArchiveFileSystem(
         const val SEPARATOR = '/'.code.toByte()
         private val SEPARATOR_BYTE_STRING = SEPARATOR.toByteString()
         private const val SEPARATOR_STRING = SEPARATOR.toInt().toChar().toString()
+        private const val SESSION_IDLE_TIMEOUT_MILLIS = 2_000L
+
+        private val sessionCloseExecutor = ScheduledThreadPoolExecutor(1) { runnable ->
+            Thread(runnable, "ArchiveSessionCloser").apply { isDaemon = true }
+        }.apply {
+            setKeepAliveTime(5, TimeUnit.SECONDS)
+            allowCoreThreadTimeOut(true)
+            removeOnCancelPolicy = true
+        }
 
         @JvmField
         val CREATOR = object : Parcelable.Creator<ArchiveFileSystem> {

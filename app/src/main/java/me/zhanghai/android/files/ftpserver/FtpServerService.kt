@@ -8,6 +8,7 @@ package me.zhanghai.android.files.ftpserver
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.IBinder
 import androidx.annotation.WorkerThread
 import androidx.core.content.ContextCompat
@@ -46,6 +47,15 @@ class FtpServerService : Service() {
     override fun onBind(intent: Intent): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            super.onTimeout(startId, fgsType)
+        }
+        executeStop()
+        stopSelf(startId)
+        stopSelf()
+    }
 
     override fun onDestroy() {
         super.onDestroy()

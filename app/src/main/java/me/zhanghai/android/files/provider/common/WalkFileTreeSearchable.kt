@@ -194,7 +194,7 @@ object WalkFileTreeSearchable {
                             exception?.printStackTrace()
                             return FileVisitResult.CONTINUE
                         }
-                        return visitor.postVisitDirectory(path, exception)
+                        return visitor.postVisitDirectory(directory, exception)
                     }
                 }
             )

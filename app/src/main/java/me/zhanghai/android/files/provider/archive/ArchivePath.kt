@@ -109,3 +109,9 @@ internal class ArchivePath : ByteStringListPath<ArchivePath>, RootablePath {
 
 val Path.isArchivePath: Boolean
     get() = this is ArchivePath
+
+fun Path.closeArchiveReadSession() {
+    if (this is ArchivePath) {
+        getFileSystem().closeCachedSession()
+    }
+}

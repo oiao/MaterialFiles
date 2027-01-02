@@ -27,18 +27,60 @@ import java.io.IOException
  * @see com.android.providers.media.scan.ModernMediaScanner.java
  */
 object MediaScanner {
+    private const val BATCH_DEBOUNCE_MILLIS = 150L
+    private const val MAX_BATCH_SIZE = 128
+
+    private val batchLock = Any()
+    private val pendingPaths = linkedMapOf<String, Boolean>()
+    private var flushScheduled = false
+
+    private val batchHandler by lazy {
+        val thread = HandlerThread("MediaScannerBatch")
+        thread.start()
+        Handler(thread.looper)
+    }
+
+    private val flushRunnable = Runnable { flushPendingScans() }
+
     fun scan(file: File, isDeleted: Boolean = false) {
         if (isRunningAsRoot) {
             return
         }
-        MediaScannerConnection.scanFile(application, arrayOf(file.path), null) { _, _ ->
-            if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && isDeleted) {
+        val shouldFlushImmediately: Boolean
+        synchronized(batchLock) {
+            val existingDeleted = pendingPaths[file.path] ?: false
+            pendingPaths[file.path] = existingDeleted || isDeleted
+            shouldFlushImmediately = pendingPaths.size >= MAX_BATCH_SIZE
+            if (!shouldFlushImmediately && !flushScheduled) {
+                flushScheduled = true
+                batchHandler.postDelayed(flushRunnable, BATCH_DEBOUNCE_MILLIS)
+            }
+        }
+        if (shouldFlushImmediately) {
+            batchHandler.removeCallbacks(flushRunnable)
+            batchHandler.post(flushRunnable)
+        }
+    }
+
+    private fun flushPendingScans() {
+        val batch: Map<String, Boolean>
+        synchronized(batchLock) {
+            flushScheduled = false
+            if (pendingPaths.isEmpty()) {
+                return
+            }
+            batch = LinkedHashMap(pendingPaths)
+            pendingPaths.clear()
+        }
+        val paths = batch.keys.toTypedArray()
+        MediaScannerConnection.scanFile(application, paths, null) { scannedPath, _ ->
+            if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && batch[scannedPath] == true) {
                 // ModernMediaScanner has a bug on Android 10 that may prevent it from removing
                 // certain files after their deletion. This has been fixed on Android 11 by
                 // https://android.googlesource.com/platform/packages/providers/MediaProvider/+/637d133d90f49dd18bda5de219184bfa9d6c2deb
                 // , but we still have to work around it for Android 10 by always trying to delete
                 // the MediaStore entry ourselves.
-                deleteMediaStoreEntryAsync(file)
+                deleteMediaStoreEntryAsync(File(scannedPath))
             }
         }
     }

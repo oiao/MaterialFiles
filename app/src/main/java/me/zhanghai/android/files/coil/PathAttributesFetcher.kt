@@ -50,6 +50,7 @@ import me.zhanghai.android.files.util.isMediaMetadataRetrieverCompatible
 import me.zhanghai.android.files.util.runWithCancellationSignal
 import me.zhanghai.android.files.util.setDataSource
 import me.zhanghai.android.files.util.valueCompat
+import okio.Path.Companion.toOkioPath
 import okio.buffer
 import okio.source
 import java.io.Closeable
@@ -127,9 +128,14 @@ class PathAttributesFetcher(
                 }
             }
             mimeType.isImage || mimeType == MimeType.GENERIC -> {
-                val inputStream = path.newInputStream()
+                val localFile = if (path.isLinuxPath) path.toFile() else null
+                val imageSource = if (localFile != null && localFile.canRead()) {
+                    ImageSource(localFile.toOkioPath())
+                } else {
+                    ImageSource(path.newInputStream().source().buffer(), options.context)
+                }
                 return SourceResult(
-                    ImageSource(inputStream.source().buffer(), options.context),
+                    imageSource,
                     if (mimeType != MimeType.GENERIC) mimeType.value else null, path.dataSource
                 )
             }

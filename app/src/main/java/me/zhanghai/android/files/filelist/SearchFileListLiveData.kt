@@ -5,8 +5,9 @@
 
 package me.zhanghai.android.files.filelist
 
-import android.os.AsyncTask
+import android.os.SystemClock
 import java8.nio.file.Path
+import me.zhanghai.android.files.app.AppExecutors
 import me.zhanghai.android.files.file.FileItem
 import me.zhanghai.android.files.file.loadFileItem
 import me.zhanghai.android.files.provider.common.search
@@ -15,10 +16,10 @@ import me.zhanghai.android.files.util.Failure
 import me.zhanghai.android.files.util.Loading
 import me.zhanghai.android.files.util.Stateful
 import me.zhanghai.android.files.util.Success
-import me.zhanghai.android.files.util.valueCompat
 import java.io.IOException
-import java.util.concurrent.ExecutorService
+import java.io.InterruptedIOException
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicLong
 
 class SearchFileListLiveData(
     private val path: Path,
@@ -26,20 +27,34 @@ class SearchFileListLiveData(
 ) : CloseableLiveData<Stateful<List<FileItem>>>() {
     private var future: Future<Unit>? = null
 
+    private val loadGeneration = AtomicLong()
+
     init {
         loadValue()
     }
 
     fun loadValue() {
+        val generation = loadGeneration.incrementAndGet()
         future?.cancel(true)
         value = Loading(emptyList())
-        future = (AsyncTask.THREAD_POOL_EXECUTOR as ExecutorService).submit<Unit> {
+        future = AppExecutors.backgroundTaskExecutor.submit<Unit> {
+            if (Thread.currentThread().isInterrupted || loadGeneration.get() != generation) {
+                return@submit
+            }
             val fileList = mutableListOf<FileItem>()
+            var lastPostedCount = 0
+            var lastPostTimeMillis = SystemClock.elapsedRealtime()
             try {
                 path.search(query, INTERVAL_MILLIS) { paths: List<Path> ->
-                    for (path in paths) {
+                    for (childPath in paths) {
+                        if (Thread.currentThread().isInterrupted ||
+                            loadGeneration.get() != generation) {
+                            throw InterruptedIOException()
+                        }
                         val fileItem = try {
-                            path.loadFileItem()
+                            childPath.loadFileItem()
+                        } catch (e: InterruptedIOException) {
+                            throw e
                         } catch (e: IOException) {
                             e.printStackTrace()
                             // TODO: Support file without information.
@@ -47,17 +62,40 @@ class SearchFileListLiveData(
                         }
                         fileList.add(fileItem)
                     }
-                    postValue(Loading(fileList.toList()))
+                    if (fileList.size > lastPostedCount) {
+                        val now = SystemClock.elapsedRealtime()
+                        val minInterval = when {
+                            fileList.size >= 4000 -> 1500L
+                            fileList.size >= 1000 -> 1000L
+                            else -> INTERVAL_MILLIS
+                        }
+                        if (lastPostedCount == 0 || now - lastPostTimeMillis >= minInterval) {
+                            lastPostedCount = fileList.size
+                            lastPostTimeMillis = now
+                            if (!Thread.currentThread().isInterrupted &&
+                                loadGeneration.get() == generation) {
+                                postValue(Loading(fileList.toList()))
+                            }
+                        }
+                    }
                 }
-                postValue(Success(fileList))
+                if (!Thread.currentThread().isInterrupted && loadGeneration.get() == generation) {
+                    postValue(Success(fileList.toList()))
+                }
+            } catch (e: InterruptedException) {
+                // Cancelled; do not publish a stale failure.
+            } catch (e: InterruptedIOException) {
+                // Cancelled; do not publish a stale failure.
             } catch (e: Exception) {
-                // TODO: Retrieval of previous value is racy.
-                postValue(Failure(valueCompat.value, e))
+                if (!Thread.currentThread().isInterrupted && loadGeneration.get() == generation) {
+                    postValue(Failure(fileList.toList(), e))
+                }
             }
         }
     }
 
     override fun close() {
+        loadGeneration.incrementAndGet()
         future?.cancel(true)
     }
 

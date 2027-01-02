@@ -40,7 +40,9 @@ class FtpServer(
                 userManager.save(user)
                 fileSystem = ProviderFileSystemFactory()
                 connectionConfig = ConnectionConfigFactory()
-                    .apply { isAnonymousLoginEnabled = true }
+                    .apply {
+                        isAnonymousLoginEnabled = username == FtpServerService.USERNAME_ANONYMOUS
+                    }
                     .createConnectionConfig()
             }
             .createServer()

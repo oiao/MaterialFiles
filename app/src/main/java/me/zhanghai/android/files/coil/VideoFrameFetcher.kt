@@ -130,8 +130,8 @@ class VideoFrameFetcher(
             } else {
                 rawScale
             }
-            val width = (scale * srcWidth).roundToInt()
-            val height = (scale * srcHeight).roundToInt()
+            val width = (scale * srcWidth).roundToInt().coerceAtLeast(1)
+            val height = (scale * srcHeight).roundToInt().coerceAtLeast(1)
             val isValidSize = if (options.allowInexactSize) {
                 outBitmap.width <= width && outBitmap.height <= height
             } else {
@@ -142,8 +142,10 @@ class VideoFrameFetcher(
                 outBitmap
             } else {
                 val config = options.config.toSoftware()
+                val scaleX = width.toFloat() / outBitmap.width
+                val scaleY = height.toFloat() / outBitmap.height
                 createBitmap(width, height, config).applyCanvas {
-                    scale(scale.toFloat(), scale.toFloat())
+                    scale(scaleX, scaleY)
                     val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                     drawBitmap(outBitmap, 0f, 0f, paint)
                     outBitmap.recycle()

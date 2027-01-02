@@ -34,6 +34,7 @@ import java8.nio.file.OpenOption
 import java8.nio.file.Path
 import java8.nio.file.Paths
 import java8.nio.file.StandardOpenOption
+import java8.nio.file.attribute.BasicFileAttributes
 import me.zhanghai.android.files.BuildConfig
 import me.zhanghai.android.files.app.storageManager
 import me.zhanghai.android.files.compat.ProxyFileDescriptorCallbackCompat
@@ -41,10 +42,9 @@ import me.zhanghai.android.files.compat.openProxyFileDescriptorCompat
 import me.zhanghai.android.files.provider.common.InvalidFileNameException
 import me.zhanghai.android.files.provider.common.IsDirectoryException
 import me.zhanghai.android.files.provider.common.force
-import me.zhanghai.android.files.provider.common.getLastModifiedTime
 import me.zhanghai.android.files.provider.common.isForceable
 import me.zhanghai.android.files.provider.common.newByteChannel
-import me.zhanghai.android.files.provider.common.size
+import me.zhanghai.android.files.provider.common.readAttributes
 import me.zhanghai.android.files.provider.document.documentUri
 import me.zhanghai.android.files.provider.document.isDocumentPath
 import me.zhanghai.android.files.provider.linux.isLinuxPath
@@ -110,6 +110,20 @@ class FileProvider : ContentProvider() {
         val path = uri.fileProviderPath
         val columns = mutableListOf<String>()
         val values = mutableListOf<Any?>()
+        var attributesLoaded = false
+        var cachedAttributes: BasicFileAttributes? = null
+        fun getAttributesOrNull(): BasicFileAttributes? {
+            if (!attributesLoaded) {
+                cachedAttributes = try {
+                    path.readAttributes(BasicFileAttributes::class.java)
+                } catch (e: IOException) {
+                    e.printStackTrace()
+                    null
+                }
+                attributesLoaded = true
+            }
+            return cachedAttributes
+        }
         loop@ for (column in projectionColumns) {
             @Suppress("DEPRECATION")
             when (column) {
@@ -118,14 +132,8 @@ class FileProvider : ContentProvider() {
                     values += path.fileName.toString()
                 }
                 OpenableColumns.SIZE -> {
-                    val size = try {
-                        path.size()
-                    } catch (e: IOException) {
-                        e.printStackTrace()
-                        null
-                    }
                     columns += column
-                    values += size
+                    values += getAttributesOrNull()?.size()
                 }
                 MediaStore.MediaColumns.DATA -> {
                     val file = try {
@@ -143,14 +151,8 @@ class FileProvider : ContentProvider() {
                     values += MimeType.guessFromPath(path.toString()).value
                 }
                 DocumentsContract.Document.COLUMN_LAST_MODIFIED -> {
-                    val lastModified = try {
-                        path.getLastModifiedTime().toMillis()
-                    } catch (e: IOException) {
-                        e.printStackTrace()
-                        null
-                    }
                     columns += column
-                    values += lastModified
+                    values += getAttributesOrNull()?.lastModifiedTime()?.toMillis()
                 }
             }
         }
@@ -239,6 +241,10 @@ class FileProvider : ContentProvider() {
         val readWrite = mode.hasBits(ParcelFileDescriptor.MODE_READ_WRITE)
         val needRead = readOnly || readWrite
         val needWrite = writeOnly || readWrite
+        if (!file.exists()) {
+            return needWrite && mode.hasBits(ParcelFileDescriptor.MODE_CREATE)
+                && file.parentFile?.canWrite() == true
+        }
         return !((needRead && !file.canRead()) || (needWrite && !file.canWrite()))
     }
 
@@ -326,11 +332,18 @@ class FileProvider : ContentProvider() {
                 this.offset = offset
             }
             val buffer = ByteBuffer.wrap(data, 0, size)
-            return try {
-                channel.write(buffer)
-            } catch (e: IOException) {
-                throw e.toErrnoException()
-            }.also { this.offset += it.toLong() }
+            while (buffer.hasRemaining()) {
+                val written = try {
+                    channel.write(buffer)
+                } catch (e: IOException) {
+                    throw e.toErrnoException()
+                }
+                if (written <= 0) {
+                    throw ErrnoException("write", OsConstants.EIO)
+                }
+                this.offset += written.toLong()
+            }
+            return (this.offset - offset).toInt()
         }
 
         @Throws(ErrnoException::class)
@@ -423,6 +436,13 @@ private val Uri.fileProviderPath: Path
         // Strip the prepended slash. A slash is always prepended because our Uri path starts with
         // our URI scheme, which can never start with a slash; but our Uri has an authority so its
         // path must start with a slash.
-        val uriPath = Uri.decode(path).substring(1)
+        val decodedPath = Uri.decode(path)
+        if (decodedPath.isNullOrEmpty() || !decodedPath.startsWith("/")) {
+            throw IllegalArgumentException("Invalid file provider URI: $this")
+        }
+        val uriPath = decodedPath.substring(1)
+        if (uriPath.isEmpty()) {
+            throw IllegalArgumentException("Empty file provider URI path: $this")
+        }
         return Paths.get(URI.create(uriPath))
     }

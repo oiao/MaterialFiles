@@ -20,7 +20,7 @@ import java.io.IOException
 import java.io.InterruptedIOException
 
 internal object LinuxCopyMove {
-    private const val SEND_FILE_COUNT = 512 * 1024
+    private const val SEND_FILE_COUNT = 4 * 1024 * 1024
 
     private val XATTR_NAME_PREFIX_USER = "user.".toByteString()
 
@@ -54,21 +54,21 @@ internal object LinuxCopyMove {
             // Symbolic links may not be supported so we cannot simply remove the target here.
         }
         if (OsConstants.S_ISREG(sourceStat.st_mode)) {
-            if (targetStat != null) {
-                try {
-                    Syscall.remove(target)
-                } catch (e: SyscallException) {
-                    if (e.errno != OsConstants.ENOENT) {
-                        throw e.toFileSystemException(target.toString())
-                    }
-                }
-            }
             val sourceFd = try {
                 Syscall.open(source, OsConstants.O_RDONLY, 0)
             } catch (e: SyscallException) {
                 throw e.toFileSystemException(source.toString())
             }
             try {
+                if (targetStat != null) {
+                    try {
+                        Syscall.remove(target)
+                    } catch (e: SyscallException) {
+                        if (e.errno != OsConstants.ENOENT) {
+                            throw e.toFileSystemException(target.toString())
+                        }
+                    }
+                }
                 var targetFlags = (OsConstants.O_WRONLY or OsConstants.O_TRUNC
                     or OsConstants.O_CREAT)
                 if (!copyOptions.replaceExisting) {
@@ -220,7 +220,10 @@ internal object LinuxCopyMove {
                 Syscall.lsetxattr(target, xattrName, xattrValue, 0)
             }
         } catch (e: SyscallException) {
-            e.printStackTrace()
+            if (e.errno != OsConstants.EOPNOTSUPP && e.errno != OsConstants.ENOSYS
+                && e.errno != OsConstants.EACCES) {
+                e.printStackTrace()
+            }
         }
     }
 
@@ -255,18 +258,28 @@ internal object LinuxCopyMove {
             if (!copyOptions.replaceExisting) {
                 throw FileAlreadyExistsException(source.toString(), target.toString(), null)
             }
-            try {
-                Syscall.remove(target)
-            } catch (e: SyscallException) {
-                throw e.toFileSystemException(target.toString())
-            }
         }
         var renameSuccessful = false
         try {
             Syscall.rename(source, target)
             renameSuccessful = true
         } catch (e: SyscallException) {
-            if (copyOptions.atomicMove) {
+            if (targetStat != null && copyOptions.replaceExisting
+                && (e.errno == OsConstants.EISDIR || e.errno == OsConstants.ENOTDIR)) {
+                try {
+                    Syscall.remove(target)
+                    Syscall.rename(source, target)
+                    renameSuccessful = true
+                } catch (e2: SyscallException) {
+                    if (copyOptions.atomicMove) {
+                        e2.maybeThrowAtomicMoveNotSupportedException(
+                            source.toString(), target.toString()
+                        )
+                        e2.maybeThrowInvalidFileNameException(target.toString())
+                        throw e2.toFileSystemException(source.toString(), target.toString())
+                    }
+                }
+            } else if (copyOptions.atomicMove) {
                 e.maybeThrowAtomicMoveNotSupportedException(source.toString(), target.toString())
                 e.maybeThrowInvalidFileNameException(target.toString())
                 throw e.toFileSystemException(source.toString(), target.toString())

@@ -37,7 +37,7 @@ class ReadArchive : Closeable {
             Archive.readSupportFilterAll(archive)
             Archive.readSupportFormatAll(archive)
             Archive.readSetCallbackData(archive, null)
-            val buffer = ByteBuffer.allocate(DEFAULT_BUFFER_SIZE)
+            val buffer = ByteBuffer.allocate(IO_BUFFER_SIZE)
             Archive.readSetReadCallback<Any?>(archive) { _, _ ->
                 buffer.clear()
                 val bytesRead = try {
@@ -79,7 +79,7 @@ class ReadArchive : Closeable {
             Archive.readSupportFilterAll(archive)
             Archive.readSupportFormatAll(archive)
             Archive.readSetCallbackData(archive, null)
-            val buffer = ByteBuffer.allocateDirect(DEFAULT_BUFFER_SIZE)
+            val buffer = ByteBuffer.allocateDirect(IO_BUFFER_SIZE)
             Archive.readSetReadCallback<Any?>(archive) { _, _ ->
                 buffer.clear()
                 val bytesRead = try {
@@ -139,7 +139,7 @@ class ReadArchive : Closeable {
         }
 
     @Throws(ArchiveException::class)
-    fun readEntry(charset: Charset): Entry? {
+    fun readEntry(charset: Charset, index: Int = -1): Entry? {
         val entry = Archive.readNextHeader(archive)
         if (entry == 0L) {
             return null
@@ -192,7 +192,7 @@ class ReadArchive : Closeable {
             getEntryString(ArchiveEntry.symlinkUtf8(entry), ArchiveEntry.symlink(entry), charset)
         return Entry(
             name, isEncrypted, lastModifiedTime, lastAccessTime, creationTime, type, size, owner,
-            group, mode, symbolicLinkTarget
+            group, mode, symbolicLinkTarget, index
         )
     }
 
@@ -218,7 +218,8 @@ class ReadArchive : Closeable {
         val owner: PosixUser?,
         val group: PosixGroup?,
         val mode: Set<PosixFileModeBit>,
-        val symbolicLinkTarget: String?
+        val symbolicLinkTarget: String?,
+        val index: Int = -1
     ) {
         val isDirectory: Boolean
             get() = type == PosixFileType.DIRECTORY
@@ -232,22 +233,26 @@ class ReadArchive : Closeable {
 
         @Throws(IOException::class)
         override fun read(): Int {
-            read(oneByteBuffer)
+            oneByteBuffer.clear()
+            Archive.readData(archive, oneByteBuffer)
+            oneByteBuffer.flip()
             return if (oneByteBuffer.hasRemaining()) oneByteBuffer.get().toUByte().toInt() else -1
         }
 
         @Throws(IOException::class)
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             val buffer = ByteBuffer.wrap(b, off, len)
-            read(buffer)
-            return if (buffer.hasRemaining()) buffer.remaining() else -1
-        }
-
-        @Throws(IOException::class)
-        private fun read(buffer: ByteBuffer) {
-            buffer.clear()
+            if (!buffer.hasRemaining()) {
+                return 0
+            }
+            val startPosition = buffer.position()
             Archive.readData(archive, buffer)
-            buffer.flip()
+            val bytesRead = buffer.position() - startPosition
+            return if (bytesRead > 0) bytesRead else -1
         }
+    }
+
+    companion object {
+        private const val IO_BUFFER_SIZE = 64 * 1024
     }
 }

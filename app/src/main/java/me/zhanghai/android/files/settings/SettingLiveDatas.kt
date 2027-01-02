@@ -6,6 +6,7 @@
 package me.zhanghai.android.files.settings
 
 import android.content.SharedPreferences
+import android.os.Build
 import android.os.Parcel
 import androidx.annotation.AnyRes
 import androidx.annotation.ArrayRes
@@ -25,6 +26,7 @@ import me.zhanghai.android.files.util.getBoolean
 import me.zhanghai.android.files.util.getFloat
 import me.zhanghai.android.files.util.getInteger
 import me.zhanghai.android.files.util.getStringArray
+import me.zhanghai.android.files.util.isEncryptedForPreferenceStorage
 import me.zhanghai.android.files.util.toBase64
 import me.zhanghai.android.files.util.toByteArray
 import me.zhanghai.android.files.util.use
@@ -61,11 +63,19 @@ class StringSettingLiveData(
         defaultValue: String
     ): String {
         val value = sharedPreferences.getString(key, defaultValue)!!
-        return if (encrypted) {
-            value.decryptForPreferenceStorageIfNeeded() ?: defaultValue
-        } else {
-            value
+        if (!encrypted) {
+            return value
         }
+        val decrypted = value.decryptForPreferenceStorageIfNeeded() ?: return defaultValue
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && sharedPreferences.contains(key)
+            && value.isNotEmpty() && !value.isEncryptedForPreferenceStorage()) {
+            try {
+                putValue(sharedPreferences, key, decrypted)
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }
+        return decrypted
     }
 
     override fun putValue(sharedPreferences: SharedPreferences, key: String, value: String) {
@@ -312,7 +322,23 @@ class ParcelValueSettingLiveData<T>(
         defaultValue: T
     ): T =
         try {
-            sharedPreferences.getString(key, null)?.asBase64()?.toParcelValue()
+            val encoded = sharedPreferences.getString(key, null)?.asBase64()
+            if (encoded != null) {
+                val rawBytes = encoded.toByteArray()
+                val result = rawBytes.toParcelValue()
+                if (result != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                    && !rawBytes.isEncryptedForPreferenceStorage()) {
+                    try {
+                        val encryptedBase64 = rawBytes.encryptForPreferenceStorage().toBase64().value
+                        sharedPreferences.edit { putString(key, encryptedBase64) }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+                result
+            } else {
+                null
+            }
         } catch (e: Exception) {
             e.printStackTrace()
             null
@@ -322,8 +348,8 @@ class ParcelValueSettingLiveData<T>(
         sharedPreferences.edit { putString(key, value?.toParcelBase64()?.value) }
     }
 
-    private fun Base64.toParcelValue(): T? {
-        val bytes = toByteArray().decryptForPreferenceStorageIfNeeded() ?: return null
+    private fun ByteArray.toParcelValue(): T? {
+        val bytes = decryptForPreferenceStorageIfNeeded() ?: return null
         return Parcel.obtain().use { parcel ->
             parcel.unmarshall(bytes, 0, bytes.size)
             parcel.setDataPosition(0)
